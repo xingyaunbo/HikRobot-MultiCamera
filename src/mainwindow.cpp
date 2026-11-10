@@ -1,10 +1,13 @@
 #include "mainwindow.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QDateTime>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -14,11 +17,148 @@
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+
+/**
+ * 预览限流间隔（毫秒）：25fps。
+ * 多路同时预览时人眼 25fps 已经够用，而把送显频率降下来能显著减少
+ * UI 线程的绘制压力和采集线程的缩放次数。
+ */
+static constexpr qint64 kPreviewIntervalMs = 40;
+
+// ============================================================
+// 参数写入线程
+// ============================================================
+ParamWriter::ParamWriter(QObject* parent) : QThread(parent)
+{
+}
+
+ParamWriter::~ParamWriter()
+{
+    shutdown();
+}
+
+void ParamWriter::floatValue(void* cam, const char* node, float v)
+{
+    Job j; j.kind = KFloat; j.cam = cam; j.node = node; j.num = v;
+    push(std::move(j));
+}
+
+void ParamWriter::intValue(void* cam, const char* node, int v)
+{
+    Job j; j.kind = KInt; j.cam = cam; j.node = node; j.num = v;
+    push(std::move(j));
+}
+
+void ParamWriter::boolValue(void* cam, const char* node, bool v)
+{
+    Job j; j.kind = KBool; j.cam = cam; j.node = node; j.num = v ? 1.0 : 0.0;
+    push(std::move(j));
+}
+
+void ParamWriter::enumValue(void* cam, const char* node, unsigned v)
+{
+    Job j; j.kind = KEnum; j.cam = cam; j.node = node; j.num = v;
+    push(std::move(j));
+}
+
+void ParamWriter::enumString(void* cam, const char* node, const char* s)
+{
+    Job j; j.kind = KEnumStr; j.cam = cam; j.node = node; j.text = s;
+    push(std::move(j));
+}
+
+void ParamWriter::command(void* cam, const char* node)
+{
+    Job j; j.kind = KCommand; j.cam = cam; j.node = node;
+    push(std::move(j));
+}
+
+/**
+ * 入队。
+ * 同一相机同一节点的未执行任务只保留最新值：拖曝光滑条时队列里永远只有一条待写，
+ * 不会因为写入慢而堆积几十个过期值。
+ */
+void ParamWriter::push(Job job)
+{
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_running) return;
+        for (auto it = m_jobs.rbegin(); it != m_jobs.rend(); ++it) {
+            if (it->cam == job.cam && it->node == job.node && it->kind == job.kind) {
+                it->num = job.num;
+                it->text = job.text;
+                return;
+            }
+        }
+        m_jobs.push_back(std::move(job));
+    }
+    m_cv.notify_one();
+}
+
+void ParamWriter::clearPending()
+{
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_jobs.clear();
+}
+
+void ParamWriter::waitIdle()
+{
+    std::unique_lock<std::mutex> lk(m_mutex);
+    m_cv.wait(lk, [this] { return m_jobs.empty() && !m_busy; });
+}
+
+void ParamWriter::shutdown()
+{
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_running = false;
+        m_jobs.clear();
+    }
+    m_cv.notify_all();
+    wait();
+}
+
+/** 后台线程主循环：串行执行写任务；失败时把节点名和错误码发回界面。 */
+void ParamWriter::run()
+{
+    for (;;) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(m_mutex);
+            m_cv.wait(lk, [this] { return !m_running || !m_jobs.empty(); });
+            if (!m_running && m_jobs.empty()) break;
+            if (m_jobs.empty()) continue;
+            job = m_jobs.front();
+            m_jobs.pop_front();
+            m_busy = true;
+        }
+
+        int ret = MV_OK;
+        switch (job.kind) {
+        case KFloat:   ret = MV_CC_SetFloatValue(job.cam, job.node.c_str(), static_cast<float>(job.num)); break;
+        case KInt:     ret = MV_CC_SetIntValueEx(job.cam, job.node.c_str(), static_cast<int>(job.num)); break;
+        case KBool:    ret = MV_CC_SetBoolValue(job.cam, job.node.c_str(), job.num != 0.0); break;
+        case KEnum:    ret = MV_CC_SetEnumValue(job.cam, job.node.c_str(), static_cast<unsigned>(job.num)); break;
+        case KEnumStr: ret = MV_CC_SetEnumValueByString(job.cam, job.node.c_str(), job.text.c_str()); break;
+        case KCommand: ret = MV_CC_SetCommandValue(job.cam, job.node.c_str()); break;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_busy = false;
+        }
+        m_cv.notify_all();
+
+        if (ret != MV_OK)
+            emit writeFailed(QString::fromUtf8(job.node.c_str()), ret);
+    }
+}
 
 // ============================================================
 // 通用小工具
@@ -31,6 +171,32 @@ static void selectComboByData(QComboBox* cb, int data)
 {
     const int idx = cb->findData(data);
     if (idx >= 0) cb->setCurrentIndex(idx);
+}
+
+/**
+ * 保存图片到指定路径。
+ *
+ * 不能用 cv::imwrite(path.toStdString(), ...)：OpenCV 在 Windows 上按 ANSI 处理路径，
+ * 中文/日文等非 ASCII 目录会直接写失败（而且不报错），表现为“点了拍照但目录里没有文件”。
+ * 这里先用 OpenCV 编码到内存，再用 QFile 写盘，QFile 走 Unicode 路径，中文目录也正常。
+ */
+static bool saveImageUnicode(const QString& path, const cv::Mat& img)
+{
+    if (img.empty()) return false;
+
+    QString ext = QFileInfo(path).suffix().toLower();
+    if (ext.isEmpty()) ext = QStringLiteral("jpg");
+    const std::string cvExt = "." + ext.toStdString();
+
+    std::vector<uchar> buf;
+    if (!cv::imencode(cvExt, img, buf)) return false;
+
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    const qint64 written = f.write(reinterpret_cast<const char*>(buf.data()),
+                                   static_cast<qint64>(buf.size()));
+    f.close();
+    return written == static_cast<qint64>(buf.size());
 }
 
 /**
@@ -78,78 +244,127 @@ void GrabThread::stop()
     m_running = false;
 }
 
-/**
- * UI 线程处理完一帧后回调解锁，允许发送下一帧。
- * 与 run() 里的 m_frameBusy 配对使用，实现“界面跟不上就丢帧”。
- */
-void GrabThread::frameHandled()
+/** 界面画完一帧预览后回调，允许采集线程继续送下一帧预览。 */
+void GrabThread::previewHandled()
 {
-    m_frameBusy = false;
+    m_previewBusy = false;
+}
+
+/** 卡片尺寸变化时更新预览目标大小（只写原子量，可从 UI 线程随时调用）。 */
+void GrabThread::setPreviewSize(const QSize& size)
+{
+    m_previewW = qMax(1, size.width());
+    m_previewH = qMax(1, size.height());
+}
+
+/** 拍照：只要下一整帧。 */
+void GrabThread::requestFullFrame()
+{
+    m_fullOnce = true;
+}
+
+/** 录像：持续要整帧；停止后恢复“只送预览”，省掉整帧转换和拷贝。 */
+void GrabThread::setWantFull(bool on)
+{
+    m_wantFull = on;
 }
 
 /**
- * 采集线程主循环：每台相机一个实例，互不影响。
- * 流程：取一帧图像缓冲 -> 统一转成 BGR8 -> 深拷贝成 cv::Mat ->
- *       归还 SDK 缓冲 -> 发信号给界面线程 -> 每秒统计一次帧率。
+ * 采集线程主循环（每台相机一个实例）。
+ *
+ * 关键优化：**不为不需要的帧做转换**。
+ * 相机原始帧（Mono/Bayer）转 BGR8 是整条链路最耗 CPU 的一步，多路并发时
+ * 会把所有核心吃满，连 UI 线程都抢不到 CPU，表现为“画面出来后整个窗口卡死”。
+ * 因此这里先判断这一帧到底要不要：
+ *   - 录像需要整帧 -> 转换并回传整帧；
+ *   - 到了预览时间点 -> 转换、缩小到卡片尺寸后回传；
+ *   - 两者都不需要 -> 直接归还 SDK 缓冲，零拷贝、零转换。
  */
 void GrabThread::run()
 {
     QElapsedTimer fpsTimer;
+    QElapsedTimer clock;
     fpsTimer.start();
-    int fpsCount = 0;
+    clock.start();
+
+    qint64 lastPreviewMs = -kPreviewIntervalMs;
+    int received = 0;   // 相机实际收到的帧数（用于显示真实帧率）
 
     while (m_running) {
         MV_FRAME_OUT info = {0};
-        // 200ms 超时：有图立刻返回，没图也不会把线程空转跑满 CPU，
-        // 同时保证 stop() 之后最多阻塞 200ms 就能退出循环。
+        // 200ms 超时：没图也不会空转占满 CPU，同时保证 stop() 后能及时退出
         if (MV_CC_GetImageBuffer(m_cam, &info, 200) != MV_OK)
             continue;
 
-        const int w = info.stFrameInfo.nWidth;
-        const int h = info.stFrameInfo.nHeight;
-        cv::Mat img;
+        ++received;
 
-        if (info.stFrameInfo.enPixelType == PixelType_Gvsp_BGR8_Packed) {
-            // 相机已经是 BGR8，直接用 SDK 缓冲构造 Mat 再 clone，
-            // clone 是必须的：缓冲归还后内存会被 SDK 复用。
-            img = cv::Mat(h, w, CV_8UC3, info.pBufAddr).clone();
+        const bool wantFull = m_wantFull.load() || m_fullOnce.exchange(false);
+        const bool previewDue = (clock.elapsed() - lastPreviewMs) >= kPreviewIntervalMs;
+
+        if (!wantFull && !previewDue) {
+            // 这一帧既不用录像也不用预览：直接还回 SDK，跳过最贵的像素转换
+            MV_CC_FreeImageBuffer(m_cam, &info);
         } else {
-            // 其它格式（Mono8 / Bayer / RGB8 ...）由 SDK 统一转成 BGR8，
-            // 这样上层界面、录像、存图只用处理一种格式。
-            MV_CC_PIXEL_CONVERT_PARAM cvt = {0};
-            cvt.nWidth = w;
-            cvt.nHeight = h;
-            cvt.pSrcData = info.pBufAddr;
-            cvt.nSrcDataLen = info.stFrameInfo.nFrameLen;
-            cvt.enSrcPixelType = info.stFrameInfo.enPixelType;
-            cvt.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
-            // 输出缓冲按 BGR8 大小（宽*高*3）复用，避免每帧都重新分配
-            m_buf.resize(static_cast<size_t>(w) * h * 3);
-            cvt.pDstBuffer = m_buf.data();
-            cvt.nDstBufferSize = static_cast<unsigned int>(m_buf.size());
+            const int w = info.stFrameInfo.nWidth;
+            const int h = info.stFrameInfo.nHeight;
+            cv::Mat img;
 
-            if (MV_CC_ConvertPixelType(m_cam, &cvt) == MV_OK)
-                img = cv::Mat(h, w, CV_8UC3, m_buf.data()).clone();   // 同上，必须 clone
+            if (info.stFrameInfo.enPixelType == PixelType_Gvsp_BGR8_Packed) {
+                // 相机已是 BGR8，直接用 SDK 缓冲构造 Mat 再 clone，
+                // clone 是必须的：缓冲归还后内存会被 SDK 复用。
+                img = cv::Mat(h, w, CV_8UC3, info.pBufAddr).clone();
+            } else {
+                // 其它格式（Mono8 / Bayer / RGB8 ...）由 SDK 统一转成 BGR8，
+                // 这样界面、录像、存图只用处理一种格式。
+                MV_CC_PIXEL_CONVERT_PARAM cvt = {0};
+                cvt.nWidth = w;
+                cvt.nHeight = h;
+                cvt.pSrcData = info.pBufAddr;
+                cvt.nSrcDataLen = info.stFrameInfo.nFrameLen;
+                cvt.enSrcPixelType = info.stFrameInfo.enPixelType;
+                cvt.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
+                // 输出缓冲按 BGR8 大小（宽*高*3）复用，避免每帧都重新分配
+                m_buf.resize(static_cast<size_t>(w) * h * 3);
+                cvt.pDstBuffer = m_buf.data();
+                cvt.nDstBufferSize = static_cast<unsigned int>(m_buf.size());
+
+                if (MV_CC_ConvertPixelType(m_cam, &cvt) == MV_OK)
+                    img = cv::Mat(h, w, CV_8UC3, m_buf.data()).clone();   // 同上，必须 clone
+            }
+
+            // 无论转换成功与否都要归还缓冲，否则 SDK 缓冲池很快耗尽导致卡采
+            MV_CC_FreeImageBuffer(m_cam, &info);
+
+            if (!img.empty()) {
+                // 整帧：拍照/录像用
+                if (wantFull)
+                    emit fullFrameReady(m_id, img);
+
+                // 预览：先缩到卡片尺寸，界面只处理小图；界面还没画完上一帧就跳过
+                if (previewDue && !m_previewBusy.exchange(true)) {
+                    lastPreviewMs = clock.elapsed();
+                    const int pw = m_previewW.load();
+                    const int ph = m_previewH.load();
+                    cv::Mat small = img;
+                    if (pw > 0 && ph > 0 && (img.cols > pw || img.rows > ph)) {
+                        const double s = std::min(static_cast<double>(pw) / img.cols,
+                                                  static_cast<double>(ph) / img.rows);
+                        cv::resize(img, small,
+                                   cv::Size(qMax(1, static_cast<int>(img.cols * s)),
+                                            qMax(1, static_cast<int>(img.rows * s))),
+                                   cv::INTER_NEAREST);
+                    }
+                    emit previewReady(m_id, small);
+                }
+            }
         }
 
-        // 无论转换成功与否都要归还缓冲，否则 SDK 缓冲池很快耗尽导致卡采
-        MV_CC_FreeImageBuffer(m_cam, &info);
-        if (img.empty())
-            continue;
-
-        // 界面还没画完上一帧就丢掉这一帧，避免事件队列无限积压；
-        // exchange 返回旧值 true 说明上一帧仍在渲染，这一帧直接丢弃。
-        if (!m_frameBusy.exchange(true)) {
-            emit frameReady(m_id, img);
-            ++fpsCount;
-        }
-
-        // 每满 1 秒上报一次实际帧率（只统计真正送显的帧，不含丢弃帧）
+        // 每满 1 秒上报一次相机实际帧率（用收到的帧数统计，不受预览限流影响）
         const double sec = fpsTimer.elapsed() / 1000.0;
         if (sec >= 1.0) {
-            emit fpsChanged(m_id, fpsCount / sec);
+            emit fpsChanged(m_id, received / sec);
             fpsTimer.restart();
-            fpsCount = 0;
+            received = 0;
         }
     }
 }
@@ -216,6 +431,17 @@ void CameraTile::mousePressEvent(QMouseEvent* event)
     QFrame::mousePressEvent(event);   // 保留基类默认处理
 }
 
+/**
+ * 尺寸变化时把图像区大小告诉采集线程。
+ * 采集线程据此把原始整帧缩小到该尺寸再送显，界面端不再处理大图。
+ */
+void CameraTile::resizeEvent(QResizeEvent* event)
+{
+    QFrame::resizeEvent(event);
+    if (view)
+        emit previewSizeChanged(m_id, view->size());
+}
+
 // ============================================================
 // 主窗口
 // ============================================================
@@ -227,6 +453,8 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
 {
     // cv::Mat 要跨线程通过信号传递，必须先注册成 Qt 元类型，否则排队连接会失败
     qRegisterMetaType<cv::Mat>("cv::Mat");
+    // 参数快照同样跨线程传递
+    qRegisterMetaType<CamParams>("CamParams");
 
     setWindowTitle(QStringLiteral("多相机控制 - 海康 MVS"));
     resize(1500, 900);   // 默认 2 列预览，4 路时为 2x2 布局
@@ -236,18 +464,59 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
     enumDevices();
     updateActionState();
     statusBar()->showMessage(QStringLiteral("就绪"));
+
+    // ---- 参数异步写入线程 ----
+    m_writer = new ParamWriter(this);
+    connect(m_writer, &ParamWriter::writeFailed, this, [this](const QString& node, int code) {
+        m_labelStatus->setText(QStringLiteral("写入 %1 失败: 0x%2")
+            .arg(node).arg(static_cast<unsigned>(code), 0, 16));
+    });
+    m_writer->start();
+
+    // ---- 滑条防抖：拖动过程中只记录，停手 120ms 后才真正下发 ----
+    m_expDebounce = new QTimer(this);
+    m_expDebounce->setSingleShot(true);
+    m_expDebounce->setInterval(120);
+    connect(m_expDebounce, &QTimer::timeout, this, [this] {
+        if (activeOpen()) m_writer->floatValue(activeHandle(), "ExposureTime",
+                                              static_cast<float>(m_slideExp->value()));
+    });
+
+    m_gainDebounce = new QTimer(this);
+    m_gainDebounce->setSingleShot(true);
+    m_gainDebounce->setInterval(120);
+    connect(m_gainDebounce, &QTimer::timeout, this, [this] {
+        if (activeOpen()) m_writer->floatValue(activeHandle(), "Gain",
+                                              static_cast<float>(m_slideGain->value()));
+    });
+
+    // ---- 诊断：界面卡顿监测 ----
+    // 每 200ms 打一次点，如果实际间隔明显超过 200ms，说明 UI 线程被某段同步代码堵住了。
+    // 输出在 VS 的“输出”窗口里，用来定位卡顿到底发生在哪一步。
+    auto* lagTimer = new QTimer(this);
+    lagTimer->setInterval(200);
+    connect(lagTimer, &QTimer::timeout, this, [] {
+        static qint64 last = QDateTime::currentMSecsSinceEpoch();
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 lag = now - last - 200;
+        last = now;
+        if (lag > 250)
+            qDebug() << "[UI] 事件循环被阻塞约" << lag << "ms";
+    });
+    lagTimer->start();
 }
 
 /** 析构时务必关闭所有相机：先停线程再关句柄，防止线程访问已销毁的句柄。 */
 MultiCameraWindow::~MultiCameraWindow()
 {
     closeAllCameras();
+    if (m_writer) m_writer->shutdown();   // 所有相机都关了，写线程也该退出
 }
 
 /**
  * 搭建主界面骨架。
  * 整体布局：左侧（设备表 + 当前相机条 + 预览网格 + 控制按钮） | 右侧（参数页 Tab）。
- * 这里只创建控件并连信号，控件初值由 refreshUi()/refreshInfo() 统一回填。
+ * 这里只创建控件并连信号，控件初值由后台读取的 applyParams() 统一回填。
  */
 void MultiCameraWindow::buildUi()
 {
@@ -401,7 +670,7 @@ void MultiCameraWindow::buildUi()
 /**
  * 创建右侧参数页（采集 / 曝光增益 / 触发 / 图像处理 / 传输设备）并连接信号。
  *
- * 所有参数控件都只作用于“当前相机”（m_active），切换相机时由 refreshUi()
+ * 所有参数控件都只作用于“当前相机”（m_active），切换相机时由后台线程
  * 重新读取并回填。回填过程会触发控件的 valueChanged/currentIndexChanged，
  * 因此每个槽函数开头都用 `m_updating` 判断，避免“读参数”反而写成“改参数”。
  */
@@ -536,7 +805,7 @@ void MultiCameraWindow::buildTabs()
     m_chkTrigCache = new QCheckBox(QStringLiteral("触发缓存"));
     f3->addRow(QString(), m_chkTrigCache);
 
-    // 只有“触发模式 + 软件触发源”时才允许点这个按钮，状态由 refreshUi()/槽函数维护
+    // 只有“触发模式 + 软件触发源”时才允许点这个按钮，状态由 applyParams()/槽函数维护
     m_btnSoftTrig = new QPushButton(QStringLiteral("软件触发"));
     m_btnSoftTrig->setEnabled(false);
     f3->addRow(m_btnSoftTrig);
@@ -633,8 +902,8 @@ void MultiCameraWindow::buildTabs()
     // ============ 参数页信号（作用于当前相机）============
     // 这些 lambda 都遵循同一套路：
     //   1) activeOpen() 判断当前是否有打开且可用的相机；
-    //   2) m_updating 判断是不是 refreshUi() 正在回填控件（是则忽略，避免死循环）；
-    //   3) 写节点后调用 report() 汇报错误，必要时 refreshUi() 重新读取真实值。
+    //   2) m_updating 判断是不是 applyParams() 正在回填控件（是则忽略，避免死循环）；
+    //   3) 写节点后调用 report() 汇报错误，必要时 startParamRefresh() 重新读取真实值。
     // 凡是会改变图像尺寸/数据格式的“结构型参数”，都走 applyStructural（先停流再写）。
 
     // ROI（宽/高/偏移）：必须停流后再写，否则相机会拒绝或直接断流
@@ -646,7 +915,7 @@ void MultiCameraWindow::buildTabs()
             report(setIntNode("OffsetX", m_spinOffX->value()), QStringLiteral("设置水平偏移"));
             report(setIntNode("OffsetY", m_spinOffY->value()), QStringLiteral("设置垂直偏移"));
         });
-        refreshUi();   // 相机可能自动修正参数，重新读回真实值
+        startParamRefresh();   // 相机可能自动修正参数，后台重新读回真实值
     });
 
     // Binning：开 Binning 时把抽像复位为 1x1（两者互斥）
@@ -661,7 +930,7 @@ void MultiCameraWindow::buildTabs()
                 setEnumNode("DecimationVertical", 1);
             }
         });
-        refreshUi();
+        startParamRefresh();
     });
 
     // 抽像：开抽像时把 Binning 复位为 1x1（两者互斥）
@@ -676,7 +945,7 @@ void MultiCameraWindow::buildTabs()
                 setEnumNode("BinningVertical", 1);
             }
         });
-        refreshUi();
+        startParamRefresh();
     });
 
     // 镜像：布尔节点，不需要停流
@@ -694,7 +963,7 @@ void MultiCameraWindow::buildTabs()
         if (!activeOpen() || m_updating) return;
         const unsigned v = m_cmbPixelFormat->currentData().toUInt();
         applyStructural([this, v] { report(setEnumNode("PixelFormat", v), QStringLiteral("设置像素格式")); });
-        refreshUi();
+        startParamRefresh();
     });
 
     // 帧率限制：勾选时使能节点并把滑条值写进去，同时放开输入框
@@ -736,16 +1005,11 @@ void MultiCameraWindow::buildTabs()
         report(setEnumStr("BalanceWhiteAuto", "Once"), QStringLiteral("一键白平衡"));
     });
 
-    // 切换 R/G/B 通道后，BalanceRatio 节点的范围/当前值会变，需要重新读一次
+    // 切换 R/G/B 通道后，BalanceRatio 的范围/当前值会变；交给后台线程重新读取
     connect(m_cmbBalanceSel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (!activeOpen() || m_updating) return;
         report(setEnumNode("BalanceRatioSelector", m_cmbBalanceSel->currentData().toUInt()), QStringLiteral("白平衡通道"));
-        MVCC_INTVALUE_EX iv = {0};
-        if (MV_CC_GetIntValueEx(activeHandle(), "BalanceRatio", &iv) == MV_OK) {
-            QSignalBlocker b(m_spinBalance);   // 回填时不触发 valueChanged，防止把值再写一遍
-            m_spinBalance->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-            m_spinBalance->setValue(static_cast<int>(iv.nCurValue));
-        }
+        startParamRefresh();
     });
     connect(m_spinBalance, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
         if (!activeOpen() || m_updating) return;
@@ -803,14 +1067,14 @@ void MultiCameraWindow::buildTabs()
     connect(btnPacket, &QPushButton::clicked, this, [this] {
         if (!activeOpen()) return;
         applyStructural([this] { report(setIntNode("GevSCPSPacketSize", m_spinPacket->value()), QStringLiteral("设置包大小")); });
-        refreshUi();
+        startParamRefresh();
     });
     connect(btnScpd, &QPushButton::clicked, this, [this] {
         if (!activeOpen()) return;
         applyStructural([this] { report(setIntNode("GevSCPD", m_spinScpd->value()), QStringLiteral("设置包间隔")); });
-        refreshUi();
+        startParamRefresh();
     });
-    connect(btnInfo, &QPushButton::clicked, this, [this] { refreshInfo(); });
+    connect(btnInfo, &QPushButton::clicked, this, [this] { startParamRefresh(); });
 
     // 用户参数组：保存 = 选中某组后执行 UserSetSave；加载 = 选中后执行 UserSetLoad
     connect(btnSaveSet, &QPushButton::clicked, this, [this] {
@@ -825,7 +1089,7 @@ void MultiCameraWindow::buildTabs()
             report(setEnumNode("UserSetSelector", m_cmbUserSet->currentData().toUInt()), QStringLiteral("选择用户组"));
             report(runCommand("UserSetLoad"), QStringLiteral("加载用户组"));
         });
-        refreshUi();
+        startParamRefresh();
     });
     connect(m_cmbUserSetDefault, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (!activeOpen() || m_updating) return;
@@ -946,6 +1210,9 @@ void MultiCameraWindow::openCamera(int deviceIndex)
     cs->ip = deviceIp(deviceIndex);
 
     void* handle = nullptr;
+    QElapsedTimer openTimer;   // 诊断：分别统计各步耗时（输出到 VS 输出窗口）
+    openTimer.start();
+
     int ret = MV_CC_CreateHandle(&handle, m_devList.pDeviceInfo[deviceIndex]);
     if (ret != MV_OK) {
         m_labelStatus->setText(QStringLiteral("创建句柄失败: 0x%1")
@@ -961,6 +1228,7 @@ void MultiCameraWindow::openCamera(int deviceIndex)
                 .arg(static_cast<unsigned>(ret), 0, 16));
         return;
     }
+    qDebug() << "[open]" << cs->serial << "OpenDevice 耗时" << openTimer.restart() << "ms";
 
     // ---------- 默认参数 ----------
     MV_CC_SetIntValue(handle, "GevHeartbeatTimeout", 3000);          // GigE 心跳超时(ms)，断网时相机会自动释放
@@ -970,6 +1238,7 @@ void MultiCameraWindow::openCamera(int deviceIndex)
     MV_CC_SetBoolValue(handle, "AcquisitionFrameRateEnable", false); // 不限制帧率，跑满硬件能力
     MV_CC_SetFloatValue(handle, "ExposureTime", 5000.0f);            // 5ms，室内常见亮度下的安全值
     MV_CC_SetFloatValue(handle, "Gain", 0.0f);
+    qDebug() << "[open]" << cs->serial << "默认参数 耗时" << openTimer.restart() << "ms";
 
     // 开始取流：成功后采集线程才能取到图像缓冲
     ret = MV_CC_StartGrabbing(handle);
@@ -980,6 +1249,7 @@ void MultiCameraWindow::openCamera(int deviceIndex)
             .arg(static_cast<unsigned>(ret), 0, 16));
         return;
     }
+    qDebug() << "[open]" << cs->serial << "StartGrabbing 耗时" << openTimer.restart() << "ms";
 
     cs->cam = handle;
     cs->open = true;
@@ -991,6 +1261,9 @@ void MultiCameraWindow::openCamera(int deviceIndex)
     connect(cs->tile, &CameraTile::clicked, this, [this](int id) {
         selectCamera(findSessionById(id));
     });
+    // 卡片尺寸变化 -> 通知采集线程调整预览缩放尺寸
+    connect(cs->tile, &CameraTile::previewSizeChanged,
+            this, &MultiCameraWindow::onPreviewSizeChanged);
 
     m_cams.push_back(std::move(cs));
     reflowTiles();                     // 按新路数重排预览网格
@@ -998,11 +1271,14 @@ void MultiCameraWindow::openCamera(int deviceIndex)
     startGrabThread(m_cams.back().get());
     refreshActiveCombo();
 
-    m_labelStatus->setText(QStringLiteral("已打开: %1").arg(title));
     updateActionState();
 
-    // 打开后自动设为当前相机，便于立即调参
-    selectCamera(m_cams.back().get());
+    // 打开后自动设为当前相机，便于立即调参。
+    // 批量打开时由 onOpenAll 在全部完成后统一选中，避免每台都做一次全量参数回填。
+    if (!m_batchOpening) {
+        m_labelStatus->setText(QStringLiteral("已打开: %1").arg(title));
+        selectCamera(m_cams.back().get());
+    }
 }
 
 /**
@@ -1014,9 +1290,24 @@ void MultiCameraWindow::closeCamera(CameraSession* cs)
 {
     if (!cs) return;
 
+    // 后台参数读取可能还在用这个句柄：先让它结束，并让在途结果失效
+    ++m_paramToken;
+    if (m_reader) {
+        m_reader->wait();
+        m_reader = nullptr;
+    }
+
+    // 异步写入队列里可能还有针对这个句柄的任务：清掉并等当前写完成
+    if (m_writer) {
+        m_writer->clearPending();
+        m_writer->waitIdle();
+    }
+
     stopGrabThread(cs);   // 内部会 stop + wait，确保线程已退出
 
     // 若还在录像先收尾，避免 mp4 文件损坏/句柄泄漏
+    cs->pendingRecordPath.clear();
+    cs->pendingSnapPath.clear();
     if (cs->writer) {
         cs->writer->release();
         delete cs->writer;
@@ -1081,9 +1372,13 @@ void MultiCameraWindow::closeAllCameras()
 void MultiCameraWindow::startGrabThread(CameraSession* cs)
 {
     cs->grab = new GrabThread(cs->id, cs->cam, this);
-    // 跨线程信号：frameReady 由线程发出，onFrameReady 在主线程执行（Qt 自动排队）
-    connect(cs->grab, &GrabThread::frameReady, this, &MultiCameraWindow::onFrameReady);
+    // 跨线程信号：采集线程发出，槽在主线程执行（Qt 自动排队）
+    connect(cs->grab, &GrabThread::previewReady, this, &MultiCameraWindow::onPreview);
+    connect(cs->grab, &GrabThread::fullFrameReady, this, &MultiCameraWindow::onFullFrame);
     connect(cs->grab, &GrabThread::fpsChanged, this, &MultiCameraWindow::onFps);
+    // 告诉采集线程第一版的预览尺寸，之后卡片尺寸变化时会持续更新
+    if (cs->tile && cs->tile->view)
+        cs->grab->setPreviewSize(cs->tile->view->size());
     cs->grab->start();
 }
 
@@ -1190,8 +1485,7 @@ void MultiCameraWindow::selectCamera(CameraSession* cs)
     if (m_btnSoftTrig) m_btnSoftTrig->setEnabled(
         m_cmbTrigMode && m_cmbTrigMode->currentData().toInt() == 1);
 
-    refreshUi();     // 读回该相机当前参数
-    refreshInfo();   // 读回型号/序列号/IP/温度
+    startParamRefresh();   // 后台读回该相机的参数并回填（不阻塞界面）
 }
 
 /** 根据“已打开/总数”刷新各按钮的可用状态和计数标签。 */
@@ -1241,11 +1535,50 @@ void MultiCameraWindow::onCloseSelected()
     closeCamera(findSessionByDevice(m_deviceRows[row]));
 }
 
-/** 一键打开所有枚举到的相机；已打开的会被 openCamera 内部跳过。 */
+/**
+ * 一键打开所有枚举到的相机；已打开的会被跳过。
+ *
+ * openCamera 里的建句柄/开设备/开流都是同步的 SDK 调用，全部在 UI 线程执行，
+ * 如果逐台打开还逐台刷新参数页，界面会明显“假死”。因此这里做三件事：
+ *   1) 打开过程中不切换当前相机（省掉每台一次、约数十条 SDK 读参数的回填）；
+ *   2) 每台开始前只处理绘制事件并更新状态栏，让窗口能刷新进度、但不接受鼠标键盘，
+ *      避免打开过程中用户再次点击造成重入；
+ *   3) 全部结束后只选中一次，统一回填参数页。
+ */
 void MultiCameraWindow::onOpenAll()
 {
-    for (const int devIdx : m_deviceRows)
+    if (m_deviceRows.empty()) return;
+
+    const int total = static_cast<int>(m_deviceRows.size());
+    CameraSession* lastOpened = nullptr;
+
+    m_batchOpening = true;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+
+    for (int i = 0; i < total; ++i) {
+        const int devIdx = m_deviceRows[i];
+        if (findSessionByDevice(devIdx)) continue;   // 已打开的直接跳过
+
+        m_labelStatus->setText(QStringLiteral("正在打开 %1/%2 ...").arg(i + 1).arg(total));
+        // 只处理绘制类事件：窗口能重绘出进度，同时忽略鼠标键盘，避免重入
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+        const size_t before = m_cams.size();
         openCamera(devIdx);
+        if (m_cams.size() > before) lastOpened = m_cams.back().get();
+
+        // 再刷一次事件循环，让刚打开的卡片马上显示出来，而不是等全部打开完才出现
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+
+    QApplication::restoreOverrideCursor();
+    m_batchOpening = false;
+
+    // 全部结束后统一选中最后打开的一台（只回填一次参数页）
+    if (lastOpened) selectCamera(lastOpened);
+
+    m_labelStatus->setText(QStringLiteral("已打开 %1 台相机").arg(m_cams.size()));
+    updateActionState();
 }
 
 /** 一键关闭所有已打开的相机。 */
@@ -1274,52 +1607,108 @@ void MultiCameraWindow::onDeviceCellClicked(int row, int column)
 }
 
 /**
- * 收到一路相机的新帧（在主线程执行）。
- * 1) 缓存最新帧（拍照/录像是取缓存，而不是直接取相机）；
- * 2) 录像中追加写文件；
- * 3) 转 QImage -> 缩放 -> 显示到对应卡片；
- * 4) 通知采集线程可以发下一帧。
- *
- * 注意：这里的 mat 是采集线程 clone 过的独立内存，可以安全引用；
- * 但仍按值传参并只在锁内保存 cs->last，避免与录像/拍照线程竞争。
+ * 显示一路的预览图（主线程）。
+ * 图像已经在采集线程里缩到卡片大小，这里只做一次 QImage->QPixmap 包装，
+ * 单帧开销 1ms 以内，多路并行也不会拖垮 UI 线程。
  */
-void MultiCameraWindow::onFrameReady(int cameraId, const cv::Mat& mat)
+void MultiCameraWindow::onPreview(int cameraId, const cv::Mat& mat)
 {
     CameraSession* cs = findSessionById(cameraId);
-    if (!cs || !cs->open) return;   // 关闭后残留帧直接丢弃
+    if (!cs) return;
 
-    if (!mat.empty()) {
-        {
-            std::lock_guard<std::mutex> lock(cs->mutex);
-            cs->last = mat;
-        }
+    if (cs->open && cs->tile && cs->tile->view && !mat.empty()) {
+        // cv::Mat 的 BGR888 内存布局与 QImage::Format_BGR888 一致，可直接包装（不拷贝）
+        QImage qimg(mat.data, mat.cols, mat.rows, static_cast<int>(mat.step),
+                    QImage::Format_BGR888);
+        cs->tile->view->setPixmap(QPixmap::fromImage(qimg));
+    }
 
-        // 录像：VideoWriter 只在主线程使用，因此不需要额外加锁
-        if (cs->recording && cs->writer && cs->writer->isOpened())
-            cs->writer->write(mat);
+    // 无论是否显示都要解锁，否则这一路会一直停在“忙”状态不再送预览
+    if (cs->grab) cs->grab->previewHandled();
+}
 
-        if (cs->tile && cs->tile->view) {
-            // cv::Mat 的 BGR888 内存布局与 QImage::Format_BGR888 一致，可直接包装（不拷贝）
-            QImage qimg(mat.data, mat.cols, mat.rows, static_cast<int>(mat.step),
-                        QImage::Format_BGR888);
-            QPixmap pm = QPixmap::fromImage(qimg);
-            // 按卡片实际尺寸等比缩放；FastTransformation 比平滑缩放省 CPU，适合多路预览
-            const QSize target = cs->tile->view->size();
-            if (target.width() > 20 && target.height() > 20)
-                pm = pm.scaled(target, Qt::KeepAspectRatio, Qt::FastTransformation);
-            cs->tile->view->setPixmap(pm);
+/**
+ * 处理一路的整帧（主线程）。只有拍照或录像期间才会有整帧进来：
+ * 1) 存一份到 cs->last，供录像/拍照使用；
+ * 2) 录像：第一整帧到达时才按真实分辨率创建 VideoWriter，随后逐帧写入；
+ * 3) 拍照：把这一帧写到待保存路径。
+ */
+void MultiCameraWindow::onFullFrame(int cameraId, const cv::Mat& mat)
+{
+    CameraSession* cs = findSessionById(cameraId);
+    if (!cs || mat.empty()) return;
+
+    {
+        std::lock_guard<std::mutex> lock(cs->mutex);
+        cs->last = mat;
+    }
+
+    // ---------- 录像：首帧到达后才建 writer ----------
+    if (!cs->pendingRecordPath.isEmpty()) {
+        const QString path = cs->pendingRecordPath;
+        cs->pendingRecordPath.clear();
+
+        // 用采集线程上报的实时帧率，避免在 UI 线程再读一次相机节点
+        float fps = (cs->lastFps > 1.0) ? static_cast<float>(cs->lastFps) : 30.0f;
+
+        cs->writer = new cv::VideoWriter(path.toStdString(),
+            cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, mat.size());
+        if (!cs->writer->isOpened()) {
+            delete cs->writer;
+            cs->writer = nullptr;
+            cs->recording = false;
+            if (cs->grab) cs->grab->setWantFull(false);
+            if (cs == m_active) m_btnRec->setText(QStringLiteral("开始录像"));
+            m_labelStatus->setText(QStringLiteral("录像文件打开失败"));
         }
     }
 
-    // 无论是否显示，都要解锁，否则这一路会一直停在“忙”状态不再出图
-    if (cs->grab) cs->grab->frameHandled();
+    if (cs->recording && cs->writer && cs->writer->isOpened())
+        cs->writer->write(mat);
+
+    // ---------- 拍照：整帧到齐后落盘 ----------
+    if (!cs->pendingSnapPath.isEmpty()) {
+        const QString path = cs->pendingSnapPath;
+        cs->pendingSnapPath.clear();
+        const bool ok = saveImageUnicode(path, mat);
+        qDebug() << "[snap]" << cs->serial << (ok ? "保存成功" : "保存失败") << path;
+
+        if (m_snapAllPending > 0) {
+            --m_snapAllPending;
+            if (ok) ++m_snapAllDone;
+            if (m_snapAllPending == 0) {
+                if (m_snapAllDone == m_snapAllTotal)
+                    m_labelStatus->setText(QStringLiteral("批量拍照完成: %1 张").arg(m_snapAllDone));
+                else
+                    m_labelStatus->setText(QStringLiteral("批量拍照结束: 成功 %1/%2 张（失败的相机未取到整帧或写入失败）")
+                        .arg(m_snapAllDone).arg(m_snapAllTotal));
+            } else {
+                m_labelStatus->setText(QStringLiteral("批量拍照: %1/%2")
+                    .arg(m_snapAllTotal - m_snapAllPending).arg(m_snapAllTotal));
+            }
+        } else if (ok) {
+            m_labelStatus->setText(QStringLiteral("已保存: %1").arg(path));
+        } else {
+            m_labelStatus->setText(QStringLiteral("保存失败: %1").arg(path));
+        }
+    }
 }
 
-/** 更新某一路卡片右上角的实时帧率。 */
+/** 卡片尺寸变化：把新的预览大小通知给对应的采集线程。 */
+void MultiCameraWindow::onPreviewSizeChanged(int cameraId, const QSize& size)
+{
+    CameraSession* cs = findSessionById(cameraId);
+    if (cs && cs->grab && size.width() > 20 && size.height() > 20)
+        cs->grab->setPreviewSize(size);
+}
+
+/** 更新某一路卡片右上角的实时帧率（相机实际收到的帧率）。 */
 void MultiCameraWindow::onFps(int cameraId, double fps)
 {
     CameraSession* cs = findSessionById(cameraId);
-    if (cs && cs->tile)
+    if (!cs) return;
+    cs->lastFps = fps;
+    if (cs->tile)
         cs->tile->fpsLabel->setText(QString::number(fps, 'f', 1) + QStringLiteral(" fps"));
 }
 
@@ -1353,24 +1742,20 @@ void MultiCameraWindow::onSingleShot()
 }
 
 /**
- * 把某一路相机的最新缓存帧存成图片。
- * 从 cs->last 取而不是直接从相机取，保证多路之间互不干扰，
- * 也避免在存盘时阻塞采集线程。
+ * 请求保存某一路的一帧整帧图片。
+ *
+ * 注意：不能直接取缓存（缓存只在拍照/录像时才更新，平时是空的），
+ * 这里向采集线程要“下一整帧”，等它回传后在 onFullFrame 里落盘。
+ * 这样界面线程完全不做转换，也不会阻塞。
  */
 void MultiCameraWindow::saveSnap(CameraSession* cs, const QString& path)
 {
-    if (!cs) return;
-    cv::Mat img;
-    {
-        // 只做一次浅拷贝，img 与 cs->last 共享数据；后续写入不受影响
-        std::lock_guard<std::mutex> lock(cs->mutex);
-        img = cs->last;
-    }
-    if (img.empty()) {
-        m_labelStatus->setText(QStringLiteral("相机 %1 暂无画面，无法拍照").arg(cs->serial));
+    if (!cs || !cs->open || !cs->grab) {
+        m_labelStatus->setText(QStringLiteral("相机未打开，无法拍照"));
         return;
     }
-    cv::imwrite(path.toStdString(), img);
+    cs->pendingSnapPath = path;
+    cs->grab->requestFullFrame();
 }
 
 /** 保存当前相机的一帧：弹保存对话框，文件名默认带序列号和时间戳。 */
@@ -1383,63 +1768,43 @@ void MultiCameraWindow::onSnap()
         QStringLiteral("JPEG (*.jpg)"));
     if (path.isEmpty()) return;   // 用户取消
     saveSnap(m_active, path);
+    m_labelStatus->setText(QStringLiteral("拍照: 等待整帧..."));
 }
 
 /**
  * 开始/停止某一路相机的录像。
- * 录制帧率优先取相机的 ResultingFrameRate（真实出图帧率），
- * 拿不到时退回 30fps，避免视频播放速度与实际不符。
+ *
+ * 开始时不立刻建 VideoWriter：此时还没有整帧，拿不到真实分辨率。
+ * 先记下路径并让采集线程持续送整帧，第一帧到达后在 onFullFrame 里建 writer。
  */
 void MultiCameraWindow::toggleRecord(CameraSession* cs)
 {
-    if (!cs || !cs->open) return;
+    if (!cs || !cs->open || !cs->grab) return;
 
     if (!cs->recording) {
-        // 用当前帧确定分辨率，没有画面则不允许开录
-        cv::Mat ref;
-        {
-            std::lock_guard<std::mutex> lock(cs->mutex);
-            ref = cs->last;
-        }
-        if (ref.empty()) {
-            m_labelStatus->setText(QStringLiteral("相机 %1 暂无画面，无法录像").arg(cs->serial));
-            return;
-        }
-
         const QString path = QFileDialog::getSaveFileName(
             this, QStringLiteral("录制视频"),
             "rec_" + cs->serial + "_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".mp4",
             QStringLiteral("MP4 (*.mp4)"));
         if (path.isEmpty()) return;
 
-        // 查询相机的实际输出帧率，作为视频文件的 fps
-        float fps = 30.0f;
-        MVCC_FLOATVALUE fv = {0};
-        if (MV_CC_GetFloatValue(cs->cam, "ResultingFrameRate", &fv) == MV_OK && fv.fCurValue > 1.0f)
-            fps = fv.fCurValue;
-
-        // mp4v 编码；尺寸必须与帧尺寸一致（这里用当前帧尺寸）
-        cs->writer = new cv::VideoWriter(path.toStdString(),
-            cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, ref.size());
-        if (!cs->writer->isOpened()) {
-            delete cs->writer;
-            cs->writer = nullptr;
-            m_labelStatus->setText(QStringLiteral("录像文件打开失败"));
-            return;
-        }
+        cs->pendingRecordPath = path;
         cs->recording = true;
+        cs->grab->setWantFull(true);   // 开始索取整帧
         if (cs == m_active) {
             m_btnRec->setText(QStringLiteral("停止录像"));
             m_labelStatus->setText(QStringLiteral("状态: 录像中..."));
         }
     } else {
         // 停止：release 会把 mp4 索引写完，避免文件无法播放
+        cs->recording = false;
+        cs->pendingRecordPath.clear();
+        if (cs->grab) cs->grab->setWantFull(false);   // 恢复只送预览
         if (cs->writer) {
             cs->writer->release();
             delete cs->writer;
             cs->writer = nullptr;
         }
-        cs->recording = false;
         if (cs == m_active) {
             m_btnRec->setText(QStringLiteral("开始录像"));
             m_labelStatus->setText(QStringLiteral("状态: 已连接"));
@@ -1453,32 +1818,37 @@ void MultiCameraWindow::onRecord()
     toggleRecord(m_active);
 }
 
-/** 批量拍照：选一个目录，把所有已打开相机的最新帧各存一张 jpg。 */
+/** 批量拍照：选一个目录，向所有已打开相机各要一帧整帧并保存为 jpg。 */
 void MultiCameraWindow::onSnapAll()
 {
     if (m_cams.empty()) return;
     const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择批量保存目录"));
     if (dir.isEmpty()) return;
-    int ok = 0;
+
+    m_snapAllPending = 0;
+    m_snapAllDone = 0;
+    m_snapAllTotal = 0;
+    const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss");
     for (auto& c : m_cams) {
+        if (!c->open) continue;
         // 文件名带序列号，保证多路不重名
-        const QString path = dir + "/snap_" + c->serial + "_" +
-            QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".jpg";
-        saveSnap(c.get(), path);
-        if (QFile::exists(path)) ++ok;   // 以文件是否真的写出来判断成功
+        saveSnap(c.get(), dir + "/snap_" + c->serial + "_" + ts + ".jpg");
+        ++m_snapAllPending;
+        ++m_snapAllTotal;
     }
-    m_labelStatus->setText(QStringLiteral("批量拍照完成: %1/%2").arg(ok).arg(m_cams.size()));
+    m_labelStatus->setText(QStringLiteral("批量拍照: 已请求 %1 台相机...").arg(m_snapAllPending));
 }
 
-/** 批量软触发：给每台已打开相机各发一次 TriggerSoftware。 */
+/** 批量软触发：给每台已打开相机各发一次 TriggerSoftware（异步下发）。 */
 void MultiCameraWindow::onSoftTriggerAll()
 {
-    int ok = 0;
+    int n = 0;
     for (auto& c : m_cams) {
-        if (c->open && MV_CC_SetCommandValue(c->cam, "TriggerSoftware") == MV_OK)
-            ++ok;
+        if (!c->open || !m_writer) continue;
+        m_writer->command(c->cam, "TriggerSoftware");
+        ++n;
     }
-    m_labelStatus->setText(QStringLiteral("批量软触发: %1/%2").arg(ok).arg(m_cams.size()));
+    m_labelStatus->setText(QStringLiteral("已向 %1 台相机下发软触发").arg(n));
 }
 
 /** 把当前曝光/增益滑条的值下发给所有已打开相机（多路亮度统一）。 */
@@ -1486,33 +1856,37 @@ void MultiCameraWindow::onApplyExpGainAll()
 {
     const int exp = m_slideExp->value();
     const int gain = m_slideGain->value();
-    int ok = 0;
+    int n = 0;
     for (auto& c : m_cams) {
         if (!c->open) continue;
-        if (MV_CC_SetFloatValue(c->cam, "ExposureTime", static_cast<float>(exp)) == MV_OK &&
-            MV_CC_SetFloatValue(c->cam, "Gain", static_cast<float>(gain)) == MV_OK)
-            ++ok;
+        // 逐台异步下发，避免几路相机串行写把 UI 卡住
+        if (m_writer) {
+            m_writer->floatValue(c->cam, "ExposureTime", static_cast<float>(exp));
+            m_writer->floatValue(c->cam, "Gain", static_cast<float>(gain));
+        }
+        ++n;
     }
-    m_labelStatus->setText(QStringLiteral("已下发曝光%1us/增益%2dB 到 %3/%4")
-        .arg(exp).arg(gain).arg(ok).arg(m_cams.size()));
+    m_labelStatus->setText(QStringLiteral("已下发曝光%1us/增益%2dB 到 %3 台相机")
+        .arg(exp).arg(gain).arg(n));
 }
 
-/** 曝光滑条：标签实时更新，并写入当前相机（未打开时只更新标签）。 */
+/**
+ * 曝光滑条：标签实时更新；真正下发做 120ms 防抖 + 后台写入。
+ * 拖动的过程中每动一格就发一次 GigE 写请求会排队卡顿，停手后再写一次即可。
+ */
 void MultiCameraWindow::onExp(int value)
 {
     m_labelExp->setText(QString::number(value) + QStringLiteral("us"));
     if (!activeOpen() || m_updating) return;
-    report(setFloatNode("ExposureTime", static_cast<float>(value)),
-           QStringLiteral("曝光设置(%1us)").arg(value));
+    m_expDebounce->start();   // 重新计时，停手 120ms 后写一次
 }
 
-/** 增益滑条：同上，写入当前相机。 */
+/** 增益滑条：同曝光，防抖 + 后台写入。 */
 void MultiCameraWindow::onGain(int value)
 {
     m_labelGain->setText(QString::number(value) + QStringLiteral("dB"));
     if (!activeOpen() || m_updating) return;
-    report(setFloatNode("Gain", static_cast<float>(value)),
-           QStringLiteral("增益设置(%1dB)").arg(value));
+    m_gainDebounce->start();
 }
 
 // ============================================================
@@ -1536,7 +1910,10 @@ void MultiCameraWindow::applyStructural(const std::function<void()>& fn)
     stopGrabThread(cs);
     MV_CC_StopGrabbing(cs->cam);
 
+    // 停流后控制通道空闲，这里必须同步写完再开流，否则参数会在开流后才生效
+    m_syncWrite = true;
     fn();
+    m_syncWrite = false;
 
     const int ret = MV_CC_StartGrabbing(cs->cam);
     if (ret != MV_OK) report(ret, QStringLiteral("重新开始采集"));
@@ -1544,99 +1921,235 @@ void MultiCameraWindow::applyStructural(const std::function<void()>& fn)
 }
 
 // ============================================================
-// 参数页刷新（读当前相机）
+// 参数读取（后台线程）与回填
 // ============================================================
+namespace {
+
+/** 读整型节点；失败时返回 ok=false。 */
+NodeInt readIntNode(void* cam, const char* node)
+{
+    NodeInt r;
+    MVCC_INTVALUE_EX v = {0};
+    if (MV_CC_GetIntValueEx(cam, node, &v) == MV_OK) {
+        r.ok = true;
+        r.cur = static_cast<int>(v.nCurValue);
+        r.min = static_cast<int>(v.nMin);
+        r.max = static_cast<int>(v.nMax);
+    }
+    return r;
+}
+
+/** 读浮点节点；失败时返回 ok=false。 */
+NodeFloat readFloatNode(void* cam, const char* node)
+{
+    NodeFloat r;
+    MVCC_FLOATVALUE v = {0};
+    if (MV_CC_GetFloatValue(cam, node, &v) == MV_OK) {
+        r.ok = true;
+        r.cur = v.fCurValue;
+        r.min = v.fMin;
+        r.max = v.fMax;
+    }
+    return r;
+}
+
+/** 读布尔节点；失败时返回 ok=false。 */
+NodeBool readBoolNode(void* cam, const char* node)
+{
+    NodeBool r;
+    bool v = false;
+    if (MV_CC_GetBoolValue(cam, node, &v) == MV_OK) {
+        r.ok = true;
+        r.cur = v;
+    }
+    return r;
+}
+
+/** 读枚举节点，同时带回相机支持的全部取值。 */
+NodeEnum readEnumNode(void* cam, const char* node)
+{
+    NodeEnum r;
+    MVCC_ENUMVALUE v = {0};
+    if (MV_CC_GetEnumValue(cam, node, &v) == MV_OK) {
+        r.ok = true;
+        r.cur = static_cast<int>(v.nCurValue);
+        r.supported.assign(v.nSupportValue, v.nSupportValue + v.nSupportedNum);
+    }
+    return r;
+}
+
+}  // namespace
+
+ParamReader::ParamReader(void* cam, int token, QObject* parent)
+    : QThread(parent), m_cam(cam), m_token(token)
+{
+}
+
 /**
- * 读取当前相机的全部参数并回填到右侧控件。
+ * 后台线程：把当前相机所有需要的节点读一遍。
  *
- * 两个关键点：
- * 1) m_updating 置 true：让所有写参数槽函数直接返回，防止“回填”被当成“用户修改”再写回相机；
- * 2) 每个控件用 QSignalBlocker 临时屏蔽信号，进一步避免 setValue/setCurrentIndex 触发槽函数。
- * 另外，能读到最小/最大值的节点都顺手把控件范围改成相机真实范围，避免用户设出非法值。
+ * 这段代码原来跑在 UI 线程，实测一次要 7.7 秒（取流时每个 GigE 控制请求约 150ms），
+ * 直接导致整个窗口假死。放到这里后 UI 线程完全不受影响。
  */
-void MultiCameraWindow::refreshUi()
+void ParamReader::run()
+{
+    CamParams p;
+    void* cam = m_cam;
+
+    // 采集
+    p.width  = readIntNode(cam, "Width");
+    p.height = readIntNode(cam, "Height");
+    p.offsetX = readIntNode(cam, "OffsetX");
+    p.offsetY = readIntNode(cam, "OffsetY");
+    p.binning = readEnumNode(cam, "BinningHorizontal");
+    p.decimation = readEnumNode(cam, "DecimationHorizontal");
+    p.reverseX = readBoolNode(cam, "ReverseX");
+    p.reverseY = readBoolNode(cam, "ReverseY");
+    p.pixelFormat = readEnumNode(cam, "PixelFormat");
+    p.frameRateEnable = readBoolNode(cam, "AcquisitionFrameRateEnable");
+    p.frameRate = readFloatNode(cam, "AcquisitionFrameRate");
+
+    // 曝光 / 增益 / 白平衡
+    p.exposure = readFloatNode(cam, "ExposureTime");
+    p.gain = readFloatNode(cam, "Gain");
+    p.exposureAuto = readEnumNode(cam, "ExposureAuto");
+    p.gainAuto = readEnumNode(cam, "GainAuto");
+    p.balanceAuto = readEnumNode(cam, "BalanceWhiteAuto");
+    p.balanceRatio = readIntNode(cam, "BalanceRatio");
+
+    // 触发
+    p.triggerMode = readEnumNode(cam, "TriggerMode");
+    p.triggerSource = readEnumNode(cam, "TriggerSource");
+    p.triggerDelay = readFloatNode(cam, "TriggerDelay");
+    p.triggerCache = readBoolNode(cam, "TriggerCacheEnable");
+
+    // 图像处理
+    p.gammaEnable = readBoolNode(cam, "GammaEnable");
+    p.gamma = readFloatNode(cam, "Gamma");
+    p.blackLevelEnable = readBoolNode(cam, "BlackLevelEnable");
+    p.blackLevel = readIntNode(cam, "BlackLevel");
+
+    // 传输 / 设备信息
+    p.packetSize = readIntNode(cam, "GevSCPSPacketSize");
+    p.packetDelay = readIntNode(cam, "GevSCPD");
+    p.userSet = readEnumNode(cam, "UserSetSelector");
+    p.userSetDefault = readEnumNode(cam, "UserSetDefault");
+    p.ipAddress = readIntNode(cam, "GevCurrentIPAddress");
+    p.temperature = readFloatNode(cam, "DeviceTemperature");
+
+    emit done(m_token, p);
+}
+
+/**
+ * 请求刷新当前相机参数：起一个后台线程去读，读完在 onParamsReady 里回填。
+ * 同一时间只允许一个读取线程（避免并发访问同一句柄）。
+ */
+void MultiCameraWindow::startParamRefresh()
 {
     if (!activeOpen()) return;
+    if (m_reader) {              // 一次只允许一个读取线程，避免并发访问同一句柄
+        m_refreshAgain = true;   // 记下来，等这次读完再补一次
+        return;
+    }
+
+    m_reader = new ParamReader(activeHandle(), ++m_paramToken);
+    connect(m_reader, &ParamReader::done, this, &MultiCameraWindow::onParamsReady);
+    connect(m_reader, &QThread::finished, m_reader, &QObject::deleteLater);
+    m_reader->start();
+}
+
+/** 后台读取完成：丢弃过期结果，否则回填控件；期间又有请求则补做一次。 */
+void MultiCameraWindow::onParamsReady(int token, const CamParams& params)
+{
+    m_reader = nullptr;              // 允许下一次刷新
+    const bool again = m_refreshAgain;
+    m_refreshAgain = false;
+
+    if (token == m_paramToken && activeOpen())
+        applyParams(params);
+
+    if (again && activeOpen())
+        startParamRefresh();
+}
+
+/**
+ * 把参数快照回填到右侧控件。
+ *
+ * 这里只做纯界面赋值，不涉及任何 SDK 调用，所以不会被网络拖慢。
+ * m_updating + QSignalBlocker 保证回填过程不会触发“写回相机”的槽函数。
+ */
+void MultiCameraWindow::applyParams(const CamParams& p)
+{
     m_updating = true;
-    void* cam = activeHandle();
 
-    MVCC_INTVALUE_EX iv = {0};
-    MVCC_FLOATVALUE fv = {0};
-    MVCC_ENUMVALUE ev = {0};
-
-    // ---------- 采集参数：宽/高/偏移 ----------
-    if (MV_CC_GetIntValueEx(cam, "Width", &iv) == MV_OK) {
+    // ---------- 采集参数 ----------
+    if (p.width.ok) {
         QSignalBlocker b(m_spinWidth);
-        m_spinWidth->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinWidth->setValue(static_cast<int>(iv.nCurValue));
+        m_spinWidth->setRange(p.width.min, p.width.max);
+        m_spinWidth->setValue(p.width.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "Height", &iv) == MV_OK) {
+    if (p.height.ok) {
         QSignalBlocker b(m_spinHeight);
-        m_spinHeight->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinHeight->setValue(static_cast<int>(iv.nCurValue));
+        m_spinHeight->setRange(p.height.min, p.height.max);
+        m_spinHeight->setValue(p.height.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "OffsetX", &iv) == MV_OK) {
+    if (p.offsetX.ok) {
         QSignalBlocker b(m_spinOffX);
-        m_spinOffX->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinOffX->setValue(static_cast<int>(iv.nCurValue));
+        m_spinOffX->setRange(p.offsetX.min, p.offsetX.max);
+        m_spinOffX->setValue(p.offsetX.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "OffsetY", &iv) == MV_OK) {
+    if (p.offsetY.ok) {
         QSignalBlocker b(m_spinOffY);
-        m_spinOffY->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinOffY->setValue(static_cast<int>(iv.nCurValue));
+        m_spinOffY->setRange(p.offsetY.min, p.offsetY.max);
+        m_spinOffY->setValue(p.offsetY.cur);
     }
-
-    if (MV_CC_GetEnumValue(cam, "BinningHorizontal", &ev) == MV_OK) {
+    if (p.binning.ok) {
         QSignalBlocker b(m_cmbBin);
-        selectComboByData(m_cmbBin, static_cast<int>(ev.nCurValue));
+        selectComboByData(m_cmbBin, p.binning.cur);
     }
-    if (MV_CC_GetEnumValue(cam, "DecimationHorizontal", &ev) == MV_OK) {
+    if (p.decimation.ok) {
         QSignalBlocker b(m_cmbDec);
-        selectComboByData(m_cmbDec, static_cast<int>(ev.nCurValue));
+        selectComboByData(m_cmbDec, p.decimation.cur);
     }
-
-    bool bv = false;
-    if (MV_CC_GetBoolValue(cam, "ReverseX", &bv) == MV_OK) {
+    if (p.reverseX.ok) {
         QSignalBlocker b(m_chkRevX);
-        m_chkRevX->setChecked(bv);
+        m_chkRevX->setChecked(p.reverseX.cur);
     }
-    if (MV_CC_GetBoolValue(cam, "ReverseY", &bv) == MV_OK) {
+    if (p.reverseY.ok) {
         QSignalBlocker b(m_chkRevY);
-        m_chkRevY->setChecked(bv);
+        m_chkRevY->setChecked(p.reverseY.cur);
     }
 
-    // 像素格式：清空后按相机支持列表重建，最后选中当前生效的那一项
-    if (MV_CC_GetEnumValue(cam, "PixelFormat", &ev) == MV_OK) {
+    // 像素格式：按相机支持列表重建
+    if (p.pixelFormat.ok) {
         QSignalBlocker b(m_cmbPixelFormat);
         m_cmbPixelFormat->clear();
-        for (unsigned i = 0; i < ev.nSupportedNum; ++i) {
-            const unsigned v = ev.nSupportValue[i];
+        for (const unsigned v : p.pixelFormat.supported) {
             m_cmbPixelFormat->addItem(pixName(v), v);
-            if (v == ev.nCurValue)
+            if (static_cast<int>(v) == p.pixelFormat.cur)
                 m_cmbPixelFormat->setCurrentIndex(m_cmbPixelFormat->count() - 1);
         }
     }
 
-    if (MV_CC_GetBoolValue(cam, "AcquisitionFrameRateEnable", &bv) == MV_OK) {
+    if (p.frameRateEnable.ok) {
         QSignalBlocker b(m_chkRateLimit);
-        m_chkRateLimit->setChecked(bv);
-        m_spinRate->setEnabled(bv);
+        m_chkRateLimit->setChecked(p.frameRateEnable.cur);
+        m_spinRate->setEnabled(p.frameRateEnable.cur);
     }
-    if (MV_CC_GetFloatValue(cam, "AcquisitionFrameRate", &fv) == MV_OK) {
+    if (p.frameRate.ok) {
         QSignalBlocker b(m_spinRate);
-        m_spinRate->setRange(fv.fMin, fv.fMax);
-        m_spinRate->setValue(fv.fCurValue);
+        m_spinRate->setRange(p.frameRate.min, p.frameRate.max);
+        m_spinRate->setValue(p.frameRate.cur);
     }
 
-    // 曝光：滑条范围按相机能力收窄到 100us~50ms（太短太暗、太长会拖帧率），
-    // 若相机范围本身异常（hi<=lo）则退回相机原始范围，避免 setRange 断言。
-    if (MV_CC_GetFloatValue(cam, "ExposureTime", &fv) == MV_OK) {
-        int lo = qMax(100, static_cast<int>(fv.fMin));
-        int hi = qMin(50000, static_cast<int>(fv.fMax));
-        const int cur = static_cast<int>(fv.fCurValue);
+    // 曝光：滑条范围按相机能力收窄到 100us~50ms；范围异常时退回相机原始范围
+    if (p.exposure.ok) {
+        int lo = qMax(100, static_cast<int>(p.exposure.min));
+        int hi = qMin(50000, static_cast<int>(p.exposure.max));
+        const int cur = static_cast<int>(p.exposure.cur);
         if (hi <= lo) {
-            lo = static_cast<int>(fv.fMin);
-            hi = static_cast<int>(fv.fMax);
+            lo = static_cast<int>(p.exposure.min);
+            hi = static_cast<int>(p.exposure.max);
         }
         if (cur > hi) hi = cur;
         QSignalBlocker b(m_slideExp);
@@ -1644,44 +2157,44 @@ void MultiCameraWindow::refreshUi()
         m_slideExp->setValue(qBound(lo, cur, hi));
         m_labelExp->setText(QString::number(cur) + QStringLiteral("us"));
     }
-    if (MV_CC_GetFloatValue(cam, "Gain", &fv) == MV_OK) {
+    if (p.gain.ok) {
         QSignalBlocker b(m_slideGain);
-        m_slideGain->setRange(static_cast<int>(fv.fMin), static_cast<int>(fv.fMax));
-        m_slideGain->setValue(static_cast<int>(fv.fCurValue));
+        m_slideGain->setRange(static_cast<int>(p.gain.min), static_cast<int>(p.gain.max));
+        m_slideGain->setValue(static_cast<int>(p.gain.cur));
         m_labelGain->setText(QString::number(m_slideGain->value()) + QStringLiteral("dB"));
     }
 
-    if (MV_CC_GetEnumValue(cam, "ExposureAuto", &ev) == MV_OK) {
+    // ---------- 曝光 / 增益 / 白平衡 ----------
+    if (p.exposureAuto.ok) {
         QSignalBlocker b(m_cmbExpAuto);
-        selectComboByData(m_cmbExpAuto, static_cast<int>(ev.nCurValue));
-        m_slideExp->setEnabled(ev.nCurValue == 0);
+        selectComboByData(m_cmbExpAuto, p.exposureAuto.cur);
+        m_slideExp->setEnabled(p.exposureAuto.cur == 0);
     }
-    if (MV_CC_GetEnumValue(cam, "GainAuto", &ev) == MV_OK) {
+    if (p.gainAuto.ok) {
         QSignalBlocker b(m_cmbGainAuto);
-        selectComboByData(m_cmbGainAuto, static_cast<int>(ev.nCurValue));
-        m_slideGain->setEnabled(ev.nCurValue == 0);
+        selectComboByData(m_cmbGainAuto, p.gainAuto.cur);
+        m_slideGain->setEnabled(p.gainAuto.cur == 0);
     }
-    if (MV_CC_GetEnumValue(cam, "BalanceWhiteAuto", &ev) == MV_OK) {
+    if (p.balanceAuto.ok) {
         QSignalBlocker b(m_cmbBalanceAuto);
-        selectComboByData(m_cmbBalanceAuto, static_cast<int>(ev.nCurValue));
+        selectComboByData(m_cmbBalanceAuto, p.balanceAuto.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "BalanceRatio", &iv) == MV_OK) {
+    if (p.balanceRatio.ok) {
         QSignalBlocker b(m_spinBalance);
-        m_spinBalance->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinBalance->setValue(static_cast<int>(iv.nCurValue));
+        m_spinBalance->setRange(p.balanceRatio.min, p.balanceRatio.max);
+        m_spinBalance->setValue(p.balanceRatio.cur);
     }
 
-    if (MV_CC_GetEnumValue(cam, "TriggerMode", &ev) == MV_OK) {
+    // ---------- 触发 ----------
+    if (p.triggerMode.ok) {
         QSignalBlocker b(m_cmbTrigMode);
-        selectComboByData(m_cmbTrigMode, static_cast<int>(ev.nCurValue));
-        m_btnSoftTrig->setEnabled(ev.nCurValue == 1);
+        selectComboByData(m_cmbTrigMode, p.triggerMode.cur);
+        m_btnSoftTrig->setEnabled(p.triggerMode.cur == 1);
     }
-    // 触发源：相机只上报支持的枚举值，这里把它们翻译成可读名称（7 = Software 软触发）
-    if (MV_CC_GetEnumValue(cam, "TriggerSource", &ev) == MV_OK) {
+    if (p.triggerSource.ok) {
         QSignalBlocker b(m_cmbTrigSrc);
         m_cmbTrigSrc->clear();
-        for (unsigned i = 0; i < ev.nSupportedNum; ++i) {
-            const unsigned v = ev.nSupportValue[i];
+        for (const unsigned v : p.triggerSource.supported) {
             QString name;
             switch (v) {
             case 0: name = QStringLiteral("Line0"); break;
@@ -1691,129 +2204,149 @@ void MultiCameraWindow::refreshUi()
             default: name = QStringLiteral("值 %1").arg(v); break;
             }
             m_cmbTrigSrc->addItem(name, v);
-            if (v == ev.nCurValue)
+            if (static_cast<int>(v) == p.triggerSource.cur)
                 m_cmbTrigSrc->setCurrentIndex(m_cmbTrigSrc->count() - 1);
         }
     }
-    if (MV_CC_GetFloatValue(cam, "TriggerDelay", &fv) == MV_OK) {
+    if (p.triggerDelay.ok) {
         QSignalBlocker b(m_spinTrigDelay);
-        m_spinTrigDelay->setRange(fv.fMin, qMin(fv.fMax, 2000000.0f));
-        m_spinTrigDelay->setValue(fv.fCurValue);
+        m_spinTrigDelay->setRange(p.triggerDelay.min, qMin(p.triggerDelay.max, 2000000.0));
+        m_spinTrigDelay->setValue(p.triggerDelay.cur);
     }
-    if (MV_CC_GetBoolValue(cam, "TriggerCacheEnable", &bv) == MV_OK) {
+    if (p.triggerCache.ok) {
         QSignalBlocker b(m_chkTrigCache);
-        m_chkTrigCache->setChecked(bv);
+        m_chkTrigCache->setChecked(p.triggerCache.cur);
     }
 
-    if (MV_CC_GetBoolValue(cam, "GammaEnable", &bv) == MV_OK) {
+    // ---------- 图像处理 ----------
+    if (p.gammaEnable.ok) {
         QSignalBlocker b(m_chkGamma);
-        m_chkGamma->setChecked(bv);
-        m_spinGamma->setEnabled(bv);
+        m_chkGamma->setChecked(p.gammaEnable.cur);
+        m_spinGamma->setEnabled(p.gammaEnable.cur);
     }
-    if (MV_CC_GetFloatValue(cam, "Gamma", &fv) == MV_OK) {
+    if (p.gamma.ok) {
         QSignalBlocker b(m_spinGamma);
-        m_spinGamma->setRange(fv.fMin, fv.fMax);
-        m_spinGamma->setValue(fv.fCurValue);
+        m_spinGamma->setRange(p.gamma.min, p.gamma.max);
+        m_spinGamma->setValue(p.gamma.cur);
     }
-    if (MV_CC_GetBoolValue(cam, "BlackLevelEnable", &bv) == MV_OK) {
+    if (p.blackLevelEnable.ok) {
         QSignalBlocker b(m_chkBlack);
-        m_chkBlack->setChecked(bv);
-        m_spinBlack->setEnabled(bv);
+        m_chkBlack->setChecked(p.blackLevelEnable.cur);
+        m_spinBlack->setEnabled(p.blackLevelEnable.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "BlackLevel", &iv) == MV_OK) {
+    if (p.blackLevel.ok) {
         QSignalBlocker b(m_spinBlack);
-        m_spinBlack->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinBlack->setValue(static_cast<int>(iv.nCurValue));
+        m_spinBlack->setRange(p.blackLevel.min, p.blackLevel.max);
+        m_spinBlack->setValue(p.blackLevel.cur);
     }
 
-    if (MV_CC_GetIntValueEx(cam, "GevSCPSPacketSize", &iv) == MV_OK) {
+    // ---------- 传输 / 设备 ----------
+    if (p.packetSize.ok) {
         QSignalBlocker b(m_spinPacket);
-        m_spinPacket->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinPacket->setValue(static_cast<int>(iv.nCurValue));
+        m_spinPacket->setRange(p.packetSize.min, p.packetSize.max);
+        m_spinPacket->setValue(p.packetSize.cur);
     }
-    if (MV_CC_GetIntValueEx(cam, "GevSCPD", &iv) == MV_OK) {
+    if (p.packetDelay.ok) {
         QSignalBlocker b(m_spinScpd);
-        m_spinScpd->setRange(static_cast<int>(iv.nMin), static_cast<int>(iv.nMax));
-        m_spinScpd->setValue(static_cast<int>(iv.nCurValue));
+        m_spinScpd->setRange(p.packetDelay.min, p.packetDelay.max);
+        m_spinScpd->setValue(p.packetDelay.cur);
     }
-
-    if (MV_CC_GetEnumValue(cam, "UserSetSelector", &ev) == MV_OK) {
+    if (p.userSet.ok) {
         QSignalBlocker b(m_cmbUserSet);
-        selectComboByData(m_cmbUserSet, static_cast<int>(ev.nCurValue));
+        selectComboByData(m_cmbUserSet, p.userSet.cur);
     }
-    if (MV_CC_GetEnumValue(cam, "UserSetDefault", &ev) == MV_OK) {
+    if (p.userSetDefault.ok) {
         QSignalBlocker b(m_cmbUserSetDefault);
-        selectComboByData(m_cmbUserSetDefault, static_cast<int>(ev.nCurValue));
+        selectComboByData(m_cmbUserSetDefault, p.userSetDefault.cur);
     }
 
-    m_updating = false;   // 回填结束，重新允许用户操作写参数
-}
-
-/**
- * 刷新设备信息区（型号/序列号/IP/温度）。
- * IP 用相机节点 GevCurrentIPAddress 重新读一次，USB 相机读不到则保留枚举时的值。
- */
-void MultiCameraWindow::refreshInfo()
-{
-    if (!activeOpen()) return;
-
-    MVCC_INTVALUE_EX iv = {0};
-    if (MV_CC_GetIntValueEx(activeHandle(), "GevCurrentIPAddress", &iv) == MV_OK) {
-        const unsigned int u = static_cast<unsigned int>(iv.nCurValue);
+    // 设备信息：IP 与温度
+    if (p.ipAddress.ok && m_active) {
+        const unsigned int u = static_cast<unsigned int>(p.ipAddress.cur);
         m_active->ip = QString("%1.%2.%3.%4")
             .arg((u >> 24) & 0xff).arg((u >> 16) & 0xff)
             .arg((u >> 8) & 0xff).arg(u & 0xff);
     }
+    if (m_active) {
+        const QString temp = p.temperature.ok
+            ? QString::number(p.temperature.cur, 'f', 1) + QStringLiteral(" ℃")
+            : QStringLiteral("--");
+        m_labelInfo->setText(
+            QStringLiteral("<b>型号：</b>%1<br><b>序列号：</b>%2<br><b>IP：</b>%3<br><b>温度：</b>%4")
+                .arg(m_active->model).arg(m_active->serial).arg(m_active->ip).arg(temp));
+    }
 
-    QString temp = QStringLiteral("--");
-    MVCC_FLOATVALUE fv = {0};
-    if (MV_CC_GetFloatValue(activeHandle(), "DeviceTemperature", &fv) == MV_OK)
-        temp = QString::number(fv.fCurValue, 'f', 1) + QStringLiteral(" ℃");
-
-    m_labelInfo->setText(QStringLiteral("<b>型号：</b>%1<br><b>序列号：</b>%2<br><b>IP：</b>%3<br><b>温度：</b>%4")
-        .arg(m_active->model).arg(m_active->serial).arg(m_active->ip).arg(temp));
+    m_updating = false;   // 回填结束，重新允许用户操作写参数
 }
 
 // ============================================================
 // 节点写入封装（作用于当前相机）
 // ============================================================
 // 下面几个函数把“当前相机句柄 + 节点名 + 值”封装成一行调用：
-// 没有当前相机时统一返回 -1（非 MV_OK），调用方再用 report() 统一提示错误。
+// 没有当前相机时统一返回 -1（非 MV_OK）。
+//
+// 默认走异步：只把任务丢给 ParamWriter 就返回，UI 线程不会被 GigE 控制请求卡住。
+// 结构型参数（分辨率/像素格式/参数组等）必须在停流后、开流前完成，所以
+// applyStructural 内部会临时把 m_syncWrite 置 true，此时这些函数改为同步执行。
 
 /** 写整型节点（如 Width/Height/Offset/包大小）。 */
 int MultiCameraWindow::setIntNode(const char* node, int v)
 {
-    return activeHandle() ? MV_CC_SetIntValueEx(activeHandle(), node, v) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetIntValueEx(cam, node, v);
+    m_writer->intValue(cam, node, v);
+    return MV_OK;
 }
 
 /** 写浮点节点（如 ExposureTime/Gain/Gamma）。 */
 int MultiCameraWindow::setFloatNode(const char* node, float v)
 {
-    return activeHandle() ? MV_CC_SetFloatValue(activeHandle(), node, v) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetFloatValue(cam, node, v);
+    m_writer->floatValue(cam, node, v);
+    return MV_OK;
 }
 
 /** 写布尔节点（如 ReverseX/GammaEnable）。 */
 int MultiCameraWindow::setBoolNode(const char* node, bool v)
 {
-    return activeHandle() ? MV_CC_SetBoolValue(activeHandle(), node, v) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetBoolValue(cam, node, v);
+    m_writer->boolValue(cam, node, v);
+    return MV_OK;
 }
 
 /** 按枚举数值写节点（如 TriggerMode/PixelFormat）。 */
 int MultiCameraWindow::setEnumNode(const char* node, unsigned v)
 {
-    return activeHandle() ? MV_CC_SetEnumValue(activeHandle(), node, v) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetEnumValue(cam, node, v);
+    m_writer->enumValue(cam, node, v);
+    return MV_OK;
 }
 
 /** 按枚举字符串写节点，可读性更好，也不依赖具体数值。 */
 int MultiCameraWindow::setEnumStr(const char* node, const char* s)
 {
-    return activeHandle() ? MV_CC_SetEnumValueByString(activeHandle(), node, s) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetEnumValueByString(cam, node, s);
+    m_writer->enumString(cam, node, s);
+    return MV_OK;
 }
 
 /** 执行命令型节点（如 TriggerSoftware/UserSetSave），执行一次生效一次。 */
 int MultiCameraWindow::runCommand(const char* node)
 {
-    return activeHandle() ? MV_CC_SetCommandValue(activeHandle(), node) : -1;
+    void* cam = activeHandle();
+    if (!cam) return -1;
+    if (m_syncWrite || !m_writer) return MV_CC_SetCommandValue(cam, node);
+    m_writer->command(cam, node);
+    return MV_OK;
 }
 
 /** 统一的错误提示：只在失败时把错误码写到状态栏，成功则保持原提示不变。 */

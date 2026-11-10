@@ -16,6 +16,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QFrame>
 #include <QLabel>
 #include <QMainWindow>
@@ -26,9 +27,12 @@
 #include <QThread>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "MvCameraControl.h"
@@ -39,6 +43,127 @@ Q_DECLARE_METATYPE(cv::Mat)
 class QGridLayout;
 class QTableWidget;
 class QMouseEvent;
+class QTimer;
+
+// ============================================================
+// 参数快照：在后台线程一次性读完，再交给界面回填
+// ============================================================
+/**
+ * 相机节点读一次就是一次 GigE 控制请求，正在取流时单次可达 100ms 以上。
+ * 50 多个节点串行读下来要好几秒，**绝对不能放在 UI 线程**，
+ * 否则界面直接假死（实测 7.7s）。所以用下面的结构在后台线程读、
+ * 一次读完再整体交给界面。
+ */
+
+/** 整型节点读结果。 */
+struct NodeInt   { bool ok = false; int cur = 0, min = 0, max = 0; };
+/** 浮点节点读结果。 */
+struct NodeFloat { bool ok = false; double cur = 0.0, min = 0.0, max = 0.0; };
+/** 布尔节点读结果。 */
+struct NodeBool  { bool ok = false; bool cur = false; };
+/** 枚举节点读结果（含相机支持的全部取值）。 */
+struct NodeEnum  { bool ok = false; int cur = 0; std::vector<unsigned> supported; };
+
+/** 一路相机参数的一次性快照。 */
+struct CamParams
+{
+    NodeInt width, height, offsetX, offsetY;
+    NodeInt balanceRatio, blackLevel, packetSize, packetDelay, ipAddress;
+    NodeFloat exposure, gain, frameRate, triggerDelay, gamma, temperature;
+    NodeBool reverseX, reverseY, frameRateEnable, triggerCache, gammaEnable, blackLevelEnable;
+    NodeEnum binning, decimation, pixelFormat, exposureAuto, gainAuto, balanceAuto,
+             triggerMode, triggerSource, userSet, userSetDefault;
+};
+
+Q_DECLARE_METATYPE(CamParams)
+
+/**
+ * 参数读取线程：每次刷新创建一个，读完就退出。
+ * 只做 SDK 节点读取，不碰任何 QWidget；结果通过信号回到 UI 线程。
+ */
+class ParamReader : public QThread
+{
+    Q_OBJECT
+
+public:
+    /**
+     * @param cam   相机句柄（调用方需保证读取期间句柄有效，关闭相机前会 wait）
+     * @param token 请求序号，用于丢弃过期的读取结果
+     */
+    ParamReader(void* cam, int token, QObject* parent = nullptr);
+
+signals:
+    /** 读取完成，params 为全部节点快照。 */
+    void done(int token, const CamParams& params);
+
+protected:
+    void run() override;
+
+private:
+    void* m_cam;
+    int m_token;
+};
+
+/**
+ * 参数写入线程：把节点写操作从 UI 线程移走。
+ *
+ * 取流时一次 `MV_CC_SetFloatValue` 要 300~800ms（GigE 控制通道被图像流量挤占），
+ * 直接放在 UI 线程会导致拖一下曝光滑条就卡半秒。这里改成异步队列：
+ *   - UI 线程只负责入队，立即返回；
+ *   - 同一个节点在队列里只保留最新值（拖滑条不会堆积几十个写请求）；
+ *   - 关闭相机前会先丢弃队列并等待当前写完成，避免用到已销毁的句柄。
+ */
+class ParamWriter : public QThread
+{
+    Q_OBJECT
+
+public:
+    explicit ParamWriter(QObject* parent = nullptr);
+    ~ParamWriter() override;
+
+    void floatValue(void* cam, const char* node, float v);        //!< 写浮点节点
+    void intValue(void* cam, const char* node, int v);            //!< 写整型节点
+    void boolValue(void* cam, const char* node, bool v);          //!< 写布尔节点
+    void enumValue(void* cam, const char* node, unsigned v);      //!< 按枚举值写
+    void enumString(void* cam, const char* node, const char* s);  //!< 按枚举字符串写
+    void command(void* cam, const char* node);                    //!< 执行命令型节点
+
+    /** 丢弃队列中所有待写任务（关闭相机前调用）。 */
+    void clearPending();
+
+    /** 等待当前正在执行的那一次写完成。 */
+    void waitIdle();
+
+    /** 停止线程并等待退出（析构/退出程序时调用）。 */
+    void shutdown();
+
+signals:
+    /** 某次写入失败，node 为节点名，code 为 SDK 错误码。 */
+    void writeFailed(const QString& node, int code);
+
+protected:
+    void run() override;
+
+private:
+    enum Kind { KFloat, KInt, KBool, KEnum, KEnumStr, KCommand };
+
+    struct Job
+    {
+        Kind kind = KFloat;
+        void* cam = nullptr;
+        std::string node;
+        double num = 0.0;
+        std::string text;
+    };
+
+    void push(Job job);
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<Job> m_jobs;
+    std::atomic<bool> m_running{true};
+    bool m_busy = false;
+};
 
 // ============================================================
 // 单路采集线程（每台相机一个）
@@ -46,8 +171,13 @@ class QMouseEvent;
 /**
  * 一路相机的采集线程。
  *
- * 每台相机独立一个线程：取图、像素格式转换、丢帧控制都在本线程完成，
- * 只把转换好的 cv::Mat 通过信号交给 UI 线程显示。多路相机因此互不阻塞。
+ * 核心设计：**只做必要的像素转换**。
+ * 相机原始帧可能是 Bayer/Mono，转成 BGR8 是整个链路里最耗 CPU 的一步，
+ * 因此这里按需求决定“这一帧要不要转”：
+ *   - 预览：默认限流到 25fps，并先缩小到卡片尺寸再发给界面（界面只处理小图）；
+ *   - 拍照：界面调用 requestFullFrame()，只转换并回传一帧整帧；
+ *   - 录像：界面 setWantFull(true)，期间每帧都回传整帧。
+ * 不需要的帧直接归还 SDK 缓冲，不做任何拷贝和转换。
  */
 class GrabThread : public QThread
 {
@@ -63,26 +193,42 @@ public:
     /** 请求停止采集：置标志位，run() 会在下一次循环判断时退出。 */
     void stop();
 
-    /** UI 线程处理完一帧后调用，解除“忙”标志，允许发送下一帧（用于丢帧控制）。 */
-    void frameHandled();
+    /** 界面处理完一帧预览后调用，解除“忙”标志，避免事件队列积压。 */
+    void previewHandled();
+
+    /** 设置预览目标尺寸（卡片尺寸变化时由界面调用），采集线程据此先缩小再送显。 */
+    void setPreviewSize(const QSize& size);
+
+    /** 请求下一整帧（拍照用）：只转换一帧整帧，通过 fullFrameReady 回传。 */
+    void requestFullFrame();
+
+    /** 录像期间持续索取整帧；关闭录像后恢复只送预览，避免整帧拷贝的额外开销。 */
+    void setWantFull(bool on);
 
 signals:
-    /** 一帧已转成 BGR8 的图像，跨线程发到 UI 线程显示/录像。 */
-    void frameReady(int cameraId, const cv::Mat& mat);
+    /** 缩小后的预览图（尺寸不超过 setPreviewSize 指定的值）。 */
+    void previewReady(int cameraId, const cv::Mat& mat);
 
-    /** 每秒上报一次实际送显帧率。 */
+    /** 整帧原图，仅在有拍照/录像需求时发出。 */
+    void fullFrameReady(int cameraId, const cv::Mat& mat);
+
+    /** 每秒上报一次相机实际收到的帧率。 */
     void fpsChanged(int cameraId, double fps);
 
 protected:
-    /** 线程主循环：取图 -> 转 BGR8 -> 发信号 -> 统计帧率。 */
+    /** 线程主循环：取图 -> 按需转换/缩小 -> 发信号 -> 统计帧率。 */
     void run() override;
 
 private:
     int m_id;                      //!< 会话 id，随信号一起发出
     void* m_cam;                   //!< 相机句柄（MV_CC_* 使用的 void*）
-    std::atomic<bool> m_running{true};   //!< 采集循环开关，stop() 置 false
-    std::atomic<bool> m_frameBusy{false};//!< UI 是否还在画上一帧，true 表示要丢帧
-    std::vector<unsigned char> m_buf;    //!< 像素转换输出缓冲，按帧复用避免反复分配
+    std::atomic<bool> m_running{true};      //!< 采集循环开关，stop() 置 false
+    std::atomic<bool> m_previewBusy{false}; //!< 上一帧预览界面还没画完，跳过送显
+    std::atomic<bool> m_wantFull{false};    //!< 录像中：每帧都要整帧
+    std::atomic<bool> m_fullOnce{false};    //!< 拍照：只要下一整帧
+    std::atomic<int> m_previewW{1280};      //!< 预览目标宽（卡片尺寸）
+    std::atomic<int> m_previewH{960};       //!< 预览目标高
+    std::vector<unsigned char> m_buf;       //!< 像素转换输出缓冲，按帧复用避免反复分配
 };
 
 // ============================================================
@@ -116,9 +262,15 @@ signals:
     /** 卡片被左键点击，参数为会话 id。 */
     void clicked(int cameraId);
 
+    /** 卡片尺寸变化，通知采集线程调整预览缩放尺寸。 */
+    void previewSizeChanged(int cameraId, const QSize& size);
+
 protected:
     /** 左键点击 -> 发出 clicked。 */
     void mousePressEvent(QMouseEvent* event) override;
+
+    /** 布局变化 -> 上报图像区尺寸，采集线程据此缩小预览图。 */
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     int m_id;                       //!< 会话 id
@@ -144,14 +296,17 @@ struct CameraSession
     QString model;          //!< 型号
     QString serial;         //!< 序列号
     QString ip;             //!< IP（USB 相机显示 "USB"）
+    double lastFps = 0.0;   //!< 最近一次上报的相机帧率（录制时用作视频 fps，避免再读节点）
 
-    cv::Mat last;           //!< 最新一帧，拍照/录像从这里取
+    cv::Mat last;           //!< 最近一次整帧（拍照/录像用，仅按需更新）
     std::mutex mutex;       //!< 保护 last（采集回调与拍照可能并发）
 
     CameraTile* tile = nullptr;  //!< 本路画面卡片
 
     cv::VideoWriter* writer = nullptr;  //!< 录像器，未录像时为 nullptr
     bool recording = false;             //!< 是否正在录像
+    QString pendingRecordPath;          //!< 待创建录像文件的路径（等第一整帧到了才知道分辨率）
+    QString pendingSnapPath;            //!< 待保存的拍照路径（等下一整帧到了再落盘）
 };
 
 // ============================================================
@@ -189,7 +344,9 @@ private slots:
     void onDeviceCellClicked(int row, int column);
 
     // ---------- 帧显示 / 帧率 ----------
-    void onFrameReady(int cameraId, const cv::Mat& mat);
+    void onPreview(int cameraId, const cv::Mat& mat);          //!< 显示一路的缩小预览图
+    void onFullFrame(int cameraId, const cv::Mat& mat);        //!< 处理一路的整帧（拍照/录像）
+    void onPreviewSizeChanged(int cameraId, const QSize& size); //!< 卡片尺寸变化 -> 调整缩放
     void onFps(int cameraId, double fps);
 
     // ---------- 拍照 / 录像 / 批量动作 ----------
@@ -230,8 +387,9 @@ private:
 
     // ---------- 参数读写（作用于当前相机）----------
     void applyStructural(const std::function<void()>& fn); //!< 停流 -> 改参数 -> 重开流
-    void refreshUi();        //!< 读回当前相机参数并回填控件
-    void refreshInfo();      //!< 刷新设备信息（IP/温度等）
+    void startParamRefresh();                    //!< 启动后台线程读取当前相机全部参数
+    void applyParams(const CamParams& params);   //!< 把参数快照回填到控件
+    void onParamsReady(int token, const CamParams& params);  //!< 后台读取完成
     int setIntNode(const char* node, int v);       //!< 写整型节点
     int setFloatNode(const char* node, float v);   //!< 写浮点节点
     int setBoolNode(const char* node, bool v);     //!< 写布尔节点
@@ -257,6 +415,17 @@ private:
     CameraSession* m_active = nullptr;  //!< 当前相机（参数页作用对象）
     int m_nextId = 1;                   //!< 会话 id 分配器
     bool m_updating = false;            //!< true 表示正在回填参数，忽略控件信号
+    bool m_batchOpening = false;        //!< true 表示正在批量打开，暂不逐台切换当前相机
+    int m_snapAllPending = 0;           //!< 批量拍照：还没落盘的相机数
+    int m_snapAllDone = 0;              //!< 批量拍照：已成功落盘的相机数
+    int m_snapAllTotal = 0;             //!< 批量拍照：本次请求的相机总数
+    ParamReader* m_reader = nullptr;    //!< 正在运行的参数读取线程（同一时间只允许一个）
+    int m_paramToken = 0;               //!< 参数读取请求序号，用于丢弃过期结果
+    bool m_refreshAgain = false;        //!< 读取进行中又收到刷新请求，结束后补一次
+    ParamWriter* m_writer = nullptr;    //!< 参数异步写入线程
+    bool m_syncWrite = false;           //!< true 时节点写入改为同步（applyStructural 内部使用）
+    QTimer* m_expDebounce = nullptr;    //!< 曝光滑条防抖
+    QTimer* m_gainDebounce = nullptr;   //!< 增益滑条防抖
 
     // ---------- 预览网格 ----------
     QWidget* m_previewHost = nullptr;   //!< 预览区容器

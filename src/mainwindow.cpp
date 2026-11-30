@@ -31,6 +31,19 @@
  */
 static constexpr qint64 kPreviewIntervalMs = 40;
 
+/**
+ * 拍照因缺包允许的最大重拍次数。
+ * 缺包的帧会出现横条/错位/灰块，直接存就是废片；宁可重拍也不能存坏图。
+ */
+static constexpr int kSnapMaxRetry = 5;
+
+/** 进程内共享的单调时钟（毫秒），用于让四路相机在同一时刻触发。 */
+static qint64 steadyNowMs()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 // ============================================================
 // 参数写入线程
 // ============================================================
@@ -269,16 +282,72 @@ void GrabThread::setWantFull(bool on)
     m_wantFull = on;
 }
 
+/** 开关“采集线程自己软触发”（相机处于 TriggerMode=On 时必须开启，否则拿不到图）。 */
+void GrabThread::setSelfTrigger(bool on, int intervalMs)
+{
+    m_triggerMs = qMax(20, intervalMs);
+    m_selfTrigger = on;
+}
+
+/** 拍照期间暂停预览触发：相机不再出预览帧，带宽全留给照片。 */
+void GrabThread::setPreviewPaused(bool on)
+{
+    m_previewPaused = on;
+}
+
+/**
+ * 反复丢帧直到出现一次超时（说明队列空了、也没有正在传的帧）。
+ * 只在拍照前调用：预览暂停后最多几十毫秒就会静默，之后触发的这一帧
+ * 一定是“按下按钮之后”曝光的新画面，不会混进旧的预览帧。
+ */
+void GrabThread::drainUntilQuiet(int maxMs)
+{
+    QElapsedTimer t;
+    t.start();
+    while (m_running && t.elapsed() < maxMs) {
+        MV_FRAME_OUT stale = {0};
+        if (MV_CC_GetImageBuffer(m_cam, &stale, 30) != MV_OK)
+            break;   // 30ms 没有新帧 -> 已经清干净
+        MV_CC_FreeImageBuffer(m_cam, &stale);
+    }
+}
+
+/** 设置本次拍照的绝对触发时刻（0 表示立即，不等待）。 */
+void GrabThread::setShotDeadline(qint64 steadyMs)
+{
+    m_shotDeadlineMs = steadyMs;
+}
+
+/**
+ * 拍照期间临时打开本机链路限速（200Mbps）。
+ *
+ * 注意这里不是让某一台“独占”千兆口：批量拍照时四路是同时在传的。
+ * 之所以不缺包，是因为四台各自封顶 200Mbps，合计 800Mbps < 1000Mbps，
+ * 链路总需求小于容量，交换机不会因为瞬时打满而丢包。
+ * 限速只影响这一帧传完的时间（5MP 约 200ms），不影响曝光和画质。
+ * 拍完立刻关闭限速，让预览重新跑满。
+ */
+void GrabThread::applyShotLinkLimit(bool on)
+{
+    if (!m_limitSupported) return;
+    MV_CC_SetBoolValue(m_cam, "DeviceLinkThroughputLimitMode", on);
+    if (on)
+        MV_CC_SetIntValueEx(m_cam, "DeviceLinkThroughputLimit", m_shotLimitBps);
+}
+
 /**
  * 采集线程主循环（每台相机一个实例）。
  *
- * 关键优化：**不为不需要的帧做转换**。
+ * 相机在打开时被设为软触发（TriggerMode=On / TriggerSource=Software），
+ * 因此“什么时候出图”完全由本线程决定：
+ *   - 预览：按 m_triggerMs 间隔自动触发，尽量跑高（默认 40ms -> 25fps），
+ *     预览允许丢包/掉帧，以画面跟手为优先；
+ *   - 拍照：界面置 m_fullOnce，本线程限速 -> 清场 -> 触发 -> 取帧，
+ *     这一帧独占带宽并校验丢包，保证照片完整。
+ *
+ * 另一条关键优化：**不为不需要的帧做转换**。
  * 相机原始帧（Mono/Bayer）转 BGR8 是整条链路最耗 CPU 的一步，多路并发时
  * 会把所有核心吃满，连 UI 线程都抢不到 CPU，表现为“画面出来后整个窗口卡死”。
- * 因此这里先判断这一帧到底要不要：
- *   - 录像需要整帧 -> 转换并回传整帧；
- *   - 到了预览时间点 -> 转换、缩小到卡片尺寸后回传；
- *   - 两者都不需要 -> 直接归还 SDK 缓冲，零拷贝、零转换。
  */
 void GrabThread::run()
 {
@@ -288,17 +357,78 @@ void GrabThread::run()
     clock.start();
 
     qint64 lastPreviewMs = -kPreviewIntervalMs;
+    qint64 lastTriggerMs = -100000;
     int received = 0;   // 相机实际收到的帧数（用于显示真实帧率）
 
     while (m_running) {
+        // 拍照请求优先
+        const bool snapshot = m_fullOnce.exchange(false);
+
+        if (snapshot) {
+            // 首次拍照时探测本机是否支持链路限速节点，并算出实际可用的限速值
+            if (!m_limitProbed) {
+                MVCC_INTVALUE_EX range = {0};
+                if (MV_CC_GetIntValueEx(m_cam, "DeviceLinkThroughputLimit", &range) == MV_OK) {
+                    m_limitSupported = true;
+                    m_shotLimitBps = static_cast<int>(
+                        std::min<int64_t>(std::max<int64_t>(200LL * 1000 * 1000, range.nMin),
+                                          range.nMax));
+                }
+                // 等帧超时按帧大小自适应：200Mbps 下传输时间 = 帧字节 / 25MB/s，
+                // 取 2 倍余量；高像素相机（如 2000 万像素）不会被 1 秒超时误判为失败。
+                MVCC_INTVALUE_EX payload = {0};
+                if (MV_CC_GetIntValueEx(m_cam, "PayloadSize", &payload) == MV_OK
+                    && payload.nCurValue > 0) {
+                    const double needMs = payload.nCurValue / 25000000.0 * 1000.0 * 2.0;
+                    m_shotTimeoutMs = qBound(1000, static_cast<int>(needMs), 5000);
+                }
+                m_limitProbed = true;
+            }
+
+            // 拍照四步：清场 -> 限速 -> 对齐时刻 -> 触发。
+            // 1) 清场：把队列里的旧帧和仍在传输的预览帧全部丢完（最多等 400ms），
+            //    保证后面拿到的不是按钮按下前的旧画面；
+            // 2) 限速：四台各封顶 200Mbps，合计 800Mbps 小于千兆口容量，
+            //    链路不会被打满，也就不会因为瞬时拥塞缺包；单帧约 200ms（5MP）。
+            // 3) 对齐：批量拍照时四路睡到同一个绝对时刻再触发，曝光差只有毫秒级。
+            drainUntilQuiet(400);
+            applyShotLinkLimit(true);
+
+            const qint64 deadline = m_shotDeadlineMs.load();
+            if (deadline > 0) {
+                // Windows 的 sleep 精度只有 ~15ms，最后 3ms 改为自旋，
+                // 让四路的触发真正落在同一毫秒内（曝光差在 1ms 量级）。
+                qint64 remain = deadline - steadyNowMs();
+                if (remain > 0 && remain < 3000) {
+                    if (remain > 3)
+                        QThread::msleep(static_cast<unsigned long>(remain - 3));
+                    while (steadyNowMs() < deadline)
+                        QThread::yieldCurrentThread();
+                }
+            }
+        }
+        if (m_selfTrigger.load() &&
+            (snapshot || (!m_previewPaused.load()
+                          && clock.elapsed() - lastTriggerMs >= m_triggerMs.load()))) {
+            MV_CC_SetCommandValue(m_cam, "TriggerSoftware");
+            lastTriggerMs = clock.elapsed();
+        }
+
         MV_FRAME_OUT info = {0};
-        // 200ms 超时：没图也不会空转占满 CPU，同时保证 stop() 后能及时退出
-        if (MV_CC_GetImageBuffer(m_cam, &info, 200) != MV_OK)
+        // 触发模式下用短超时轮询，保证 stop() 及时退出；
+        // 拍照那一帧等久一点（链路限速后单帧可能要上百毫秒才收完）。
+        const unsigned int timeout = snapshot ? static_cast<unsigned int>(m_shotTimeoutMs) : 30;
+        if (MV_CC_GetImageBuffer(m_cam, &info, timeout) != MV_OK) {
+            // 没取到（超时/断线）：先把预览带宽恢复，等界面决定是否重拍
+            if (snapshot) applyShotLinkLimit(false);
             continue;
+        }
 
         ++received;
 
-        const bool wantFull = m_wantFull.load() || m_fullOnce.exchange(false);
+        // nLostPacket = 本帧缺包数。不为 0 说明链路瞬时不够，图像会有撕裂/错位。
+        const int lostPackets = static_cast<int>(info.stFrameInfo.nLostPacket);
+        const bool wantFull = m_wantFull.load() || snapshot;
         const bool previewDue = (clock.elapsed() - lastPreviewMs) >= kPreviewIntervalMs;
 
         if (!wantFull && !previewDue) {
@@ -336,9 +466,9 @@ void GrabThread::run()
             MV_CC_FreeImageBuffer(m_cam, &info);
 
             if (!img.empty()) {
-                // 整帧：拍照/录像用
+                // 整帧：拍照/录像用（带上丢包数，界面据此决定是否重拍）
                 if (wantFull)
-                    emit fullFrameReady(m_id, img);
+                    emit fullFrameReady(m_id, img, lostPackets);
 
                 // 预览：先缩到卡片尺寸，界面只处理小图；界面还没画完上一帧就跳过
                 if (previewDue && !m_previewBusy.exchange(true)) {
@@ -358,6 +488,9 @@ void GrabThread::run()
                 }
             }
         }
+
+        // 拍照这一帧已处理完（含缺包帧）：立刻恢复预览带宽，预览继续跑满
+        if (snapshot) applyShotLinkLimit(false);
 
         // 每满 1 秒上报一次相机实际帧率（用收到的帧数统计，不受预览限流影响）
         const double sec = fpsTimer.elapsed() / 1000.0;
@@ -488,6 +621,33 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
     connect(m_gainDebounce, &QTimer::timeout, this, [this] {
         if (activeOpen()) m_writer->floatValue(activeHandle(), "Gain",
                                               static_cast<float>(m_slideGain->value()));
+    });
+
+    // ---- 拍照超时保护 ----
+    // 触发模式下相机若因断线/丢包一直不返回整帧，不能让预览永久停住，
+    // 也不能让“批量拍照”一直停在 x/4，这里统一兜底：放弃本次请求并恢复预览。
+    m_snapTimeout = new QTimer(this);
+    m_snapTimeout->setSingleShot(true);
+    connect(m_snapTimeout, &QTimer::timeout, this, [this] {
+        int dropped = 0;
+        for (auto& c : m_cams) {
+            if (!c->pendingSnapPath.isEmpty()) {
+                qDebug() << "[snap]" << c->serial << "等待整帧超时，放弃" << c->pendingSnapPath;
+                c->pendingSnapPath.clear();
+                c->snapRetry = 0;
+                ++dropped;
+            }
+            if (c->grab) c->grab->setPreviewPaused(false);
+        }
+        if (m_snapAllPending > 0) {
+            m_snapAllFailed += m_snapAllPending;
+            m_snapAllPending = 0;
+            m_labelStatus->setText(
+                QStringLiteral("批量拍照超时: 成功 %1/%2 张，%3 张未取到完整帧")
+                    .arg(m_snapAllDone).arg(m_snapAllTotal).arg(m_snapAllFailed));
+        } else if (dropped > 0) {
+            m_labelStatus->setText(QStringLiteral("拍照超时: 未取到完整帧，已放弃"));
+        }
     });
 
     // ---- 诊断：界面卡顿监测 ----
@@ -1232,12 +1392,28 @@ void MultiCameraWindow::openCamera(int deviceIndex)
 
     // ---------- 默认参数 ----------
     MV_CC_SetIntValue(handle, "GevHeartbeatTimeout", 3000);          // GigE 心跳超时(ms)，断网时相机会自动释放
-    MV_CC_SetEnumValue(handle, "TriggerMode", 0);                    // 默认连续采集，不用等触发
     MV_CC_SetEnumValue(handle, "ExposureAuto", 0);                   // 关自动曝光，改用固定曝光
     MV_CC_SetEnumValue(handle, "GainAuto", 0);                       // 关自动增益
-    MV_CC_SetBoolValue(handle, "AcquisitionFrameRateEnable", false); // 不限制帧率，跑满硬件能力
     MV_CC_SetFloatValue(handle, "ExposureTime", 5000.0f);            // 5ms，室内常见亮度下的安全值
     MV_CC_SetFloatValue(handle, "Gain", 0.0f);
+
+    // ---------- 带宽策略：预览跑满，拍照临时限速 ----------
+    // 预览允许丢包/掉帧，所以这里不限制链路，让画面尽量跟手；
+    // 拍照时由采集线程把限速临时打开（200Mbps/台），保证那一帧不吃丢包。
+    // 部分型号没有该节点，此时拍照只能靠“暂停预览 + 缺包重拍”兜底。
+    {
+        MVCC_INTVALUE_EX range = {0};
+        if (MV_CC_GetIntValueEx(handle, "DeviceLinkThroughputLimit", &range) == MV_OK) {
+            MV_CC_SetBoolValue(handle, "DeviceLinkThroughputLimitMode", false);
+            qDebug() << "[open]" << cs->serial << "预览不限速（拍照时临时限速 200Mbps）";
+        } else {
+            qDebug() << "[open]" << cs->serial << "该型号无链路限速节点，拍照靠暂停预览+缺包重拍保证";
+        }
+    }
+
+    // ---------- 触发模式：只有被触发时才出图 ----------
+    MV_CC_SetEnumValue(handle, "TriggerMode", 1);
+    MV_CC_SetEnumValue(handle, "TriggerSource", 7);   // 7 = Software 软触发
     qDebug() << "[open]" << cs->serial << "默认参数 耗时" << openTimer.restart() << "ms";
 
     // 开始取流：成功后采集线程才能取到图像缓冲
@@ -1379,6 +1555,11 @@ void MultiCameraWindow::startGrabThread(CameraSession* cs)
     // 告诉采集线程第一版的预览尺寸，之后卡片尺寸变化时会持续更新
     if (cs->tile && cs->tile->view)
         cs->grab->setPreviewSize(cs->tile->view->size());
+    // 相机是软触发模式，由采集线程自己周期性触发取预览。
+    // 预览以“跟手”为优先：每 40ms 触发一次（目标 25fps），链路扛不住就自然丢帧，
+    // 不做任何限速；真正要保证质量的拍照会在触发前临时限速并校验丢包。
+    cs->grab->setSelfTrigger(true, 40);
+    qDebug() << "[open]" << cs->serial << "预览触发间隔 40ms（目标 25fps，允许丢帧）";
     cs->grab->start();
 }
 
@@ -1633,7 +1814,7 @@ void MultiCameraWindow::onPreview(int cameraId, const cv::Mat& mat)
  * 2) 录像：第一整帧到达时才按真实分辨率创建 VideoWriter，随后逐帧写入；
  * 3) 拍照：把这一帧写到待保存路径。
  */
-void MultiCameraWindow::onFullFrame(int cameraId, const cv::Mat& mat)
+void MultiCameraWindow::onFullFrame(int cameraId, const cv::Mat& mat, int lostPackets)
 {
     CameraSession* cs = findSessionById(cameraId);
     if (!cs || mat.empty()) return;
@@ -1641,6 +1822,29 @@ void MultiCameraWindow::onFullFrame(int cameraId, const cv::Mat& mat)
     {
         std::lock_guard<std::mutex> lock(cs->mutex);
         cs->last = mat;
+    }
+
+    // ---------- 拍照校验：缺包的帧一律不保存 ----------
+    // 缺包会让图像出现横条/错位/局部灰块，存下来就是废片。
+    // 处理策略：丢帧后重新触发再取，最多 kSnapMaxRetry 次；仍缺包就放弃这一张并明确报错。
+    if (!cs->pendingSnapPath.isEmpty() && lostPackets > 0) {
+        if (cs->snapRetry < kSnapMaxRetry) {
+            ++cs->snapRetry;
+            qDebug() << "[snap]" << cs->serial << "本帧缺包" << lostPackets
+                     << "，重拍第" << cs->snapRetry << "次";
+            if (cs->grab) {
+                cs->grab->setShotDeadline(0);   // 重拍不再对齐，立即触发
+                cs->grab->requestFullFrame();
+            }
+            return;
+        }
+        const QString failedPath = cs->pendingSnapPath;
+        cs->pendingSnapPath.clear();
+        cs->snapRetry = 0;
+        qDebug() << "[snap]" << cs->serial << "重拍" << kSnapMaxRetry
+                 << "次仍缺包" << lostPackets << "，放弃保存" << failedPath;
+        finishSnapOne(cs, false, failedPath);
+        return;
     }
 
     // ---------- 录像：首帧到达后才建 writer ----------
@@ -1666,31 +1870,58 @@ void MultiCameraWindow::onFullFrame(int cameraId, const cv::Mat& mat)
     if (cs->recording && cs->writer && cs->writer->isOpened())
         cs->writer->write(mat);
 
-    // ---------- 拍照：整帧到齐后落盘 ----------
+    // ---------- 拍照：确认是完整帧后才落盘 ----------
     if (!cs->pendingSnapPath.isEmpty()) {
         const QString path = cs->pendingSnapPath;
         cs->pendingSnapPath.clear();
+        cs->snapRetry = 0;
         const bool ok = saveImageUnicode(path, mat);
-        qDebug() << "[snap]" << cs->serial << (ok ? "保存成功" : "保存失败") << path;
+        qDebug() << "[snap]" << cs->serial << "完整帧" << (ok ? "保存成功" : "保存失败") << path;
+        finishSnapOne(cs, ok, path);
+    }
+}
 
-        if (m_snapAllPending > 0) {
-            --m_snapAllPending;
-            if (ok) ++m_snapAllDone;
-            if (m_snapAllPending == 0) {
-                if (m_snapAllDone == m_snapAllTotal)
-                    m_labelStatus->setText(QStringLiteral("批量拍照完成: %1 张").arg(m_snapAllDone));
-                else
-                    m_labelStatus->setText(QStringLiteral("批量拍照结束: 成功 %1/%2 张（失败的相机未取到整帧或写入失败）")
-                        .arg(m_snapAllDone).arg(m_snapAllTotal));
-            } else {
-                m_labelStatus->setText(QStringLiteral("批量拍照: %1/%2")
-                    .arg(m_snapAllTotal - m_snapAllPending).arg(m_snapAllTotal));
-            }
-        } else if (ok) {
-            m_labelStatus->setText(QStringLiteral("已保存: %1").arg(path));
+/**
+ * 一张照片结束时的统一收尾（成功、缺包放弃、写盘失败都走这里）。
+ *
+ * 要做三件事：
+ * 1) 恢复预览触发（拍照期间所有相机都被暂停了）；
+ * 2) 若没有其他相机还在等照片，就全部恢复，避免单张拍照把其他路的预览永久停住；
+ * 3) 维护批量拍照的进度和最终结果，失败数单独统计。
+ */
+void MultiCameraWindow::finishSnapOne(CameraSession* cs, bool ok, const QString& path)
+{
+    bool anyPending = false;
+    for (auto& c : m_cams)
+        if (!c->pendingSnapPath.isEmpty()) { anyPending = true; break; }
+
+    if (!anyPending) {
+        if (m_snapTimeout) m_snapTimeout->stop();
+        for (auto& c : m_cams)
+            if (c->grab) c->grab->setPreviewPaused(false);
+    }
+
+    if (m_snapAllPending > 0) {
+        --m_snapAllPending;
+        if (ok) ++m_snapAllDone; else ++m_snapAllFailed;
+
+        if (m_snapAllPending == 0) {
+            if (m_snapAllFailed == 0)
+                m_labelStatus->setText(
+                    QStringLiteral("批量拍照完成: %1 张，全部为完整帧").arg(m_snapAllDone));
+            else
+                m_labelStatus->setText(
+                    QStringLiteral("批量拍照结束: 成功 %1/%2 张，%3 张缺包未保存")
+                        .arg(m_snapAllDone).arg(m_snapAllTotal).arg(m_snapAllFailed));
         } else {
-            m_labelStatus->setText(QStringLiteral("保存失败: %1").arg(path));
+            m_labelStatus->setText(QStringLiteral("批量拍照: %1/%2")
+                .arg(m_snapAllTotal - m_snapAllPending).arg(m_snapAllTotal));
         }
+    } else if (ok) {
+        m_labelStatus->setText(QStringLiteral("已保存: %1").arg(path));
+    } else {
+        m_labelStatus->setText(QStringLiteral("拍照失败: %1（连续缺包，未保存）")
+            .arg(cs ? cs->serial : QString()));
     }
 }
 
@@ -1748,13 +1979,24 @@ void MultiCameraWindow::onSingleShot()
  * 这里向采集线程要“下一整帧”，等它回传后在 onFullFrame 里落盘。
  * 这样界面线程完全不做转换，也不会阻塞。
  */
-void MultiCameraWindow::saveSnap(CameraSession* cs, const QString& path)
+void MultiCameraWindow::saveSnap(CameraSession* cs, const QString& path, qint64 deadlineMs)
 {
     if (!cs || !cs->open || !cs->grab) {
         m_labelStatus->setText(QStringLiteral("相机未打开，无法拍照"));
         return;
     }
+    // 拍照期间暂停所有相机的预览触发：链路上只剩要拍的几帧，带宽全给照片，
+    // 这是“截图不缺包”的关键。拍照结束后由 finishSnapOne 统一恢复。
+    for (auto& c : m_cams)
+        if (c->grab) c->grab->setPreviewPaused(true);
+    if (m_snapTimeout) m_snapTimeout->start(15000);   // 15s 兜底，避免预览被永久暂停
+
     cs->pendingSnapPath = path;
+    cs->snapRetry = 0;          // 新的一张，重拍计数归零
+
+    // 批量拍照时四路共用同一个 deadline，采集线程会睡到那一刻再触发，
+    // 这样四张照片的曝光时刻差在毫秒级；单张拍照 deadline=0，立即触发。
+    cs->grab->setShotDeadline(deadlineMs);
     cs->grab->requestFullFrame();
 }
 
@@ -1762,6 +2004,10 @@ void MultiCameraWindow::saveSnap(CameraSession* cs, const QString& path)
 void MultiCameraWindow::onSnap()
 {
     if (!activeOpen()) return;
+    if (m_snapAllPending > 0) {
+        m_labelStatus->setText(QStringLiteral("批量拍照进行中，请稍候"));
+        return;
+    }
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("保存图片"),
         "snap_" + m_active->serial + "_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".jpg",
@@ -1818,25 +2064,42 @@ void MultiCameraWindow::onRecord()
     toggleRecord(m_active);
 }
 
-/** 批量拍照：选一个目录，向所有已打开相机各要一帧整帧并保存为 jpg。 */
+/**
+ * 批量拍照：四路在同一个时刻触发，各取一张完整帧，存到指定目录。
+ *
+ * 时序：
+ *   暂停全部预览 -> 各线程清空旧帧 -> 睡到统一 deadline -> 四路同时触发
+ *   -> 各自限速收帧 -> 校验 nLostPacket -> 完整才存盘（缺包自动重拍）
+ */
 void MultiCameraWindow::onSnapAll()
 {
     if (m_cams.empty()) return;
+    if (m_snapAllPending > 0) {
+        m_labelStatus->setText(QStringLiteral("上一批拍照尚未结束，请稍候再拍"));
+        return;
+    }
     const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择批量保存目录"));
     if (dir.isEmpty()) return;
 
     m_snapAllPending = 0;
     m_snapAllDone = 0;
+    m_snapAllFailed = 0;
     m_snapAllTotal = 0;
-    const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss");
+
+    // 时间戳带毫秒，连续快速拍摄也不会重名
+    const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss_zzz");
+    // 四路共用同一个触发时刻：留 300ms 给各线程把队列里的旧帧清干净
+    const qint64 deadline = steadyNowMs() + 300;
+
     for (auto& c : m_cams) {
         if (!c->open) continue;
         // 文件名带序列号，保证多路不重名
-        saveSnap(c.get(), dir + "/snap_" + c->serial + "_" + ts + ".jpg");
+        saveSnap(c.get(), dir + "/snap_" + c->serial + "_" + ts + ".jpg", deadline);
         ++m_snapAllPending;
         ++m_snapAllTotal;
     }
-    m_labelStatus->setText(QStringLiteral("批量拍照: 已请求 %1 台相机...").arg(m_snapAllPending));
+    m_labelStatus->setText(
+        QStringLiteral("批量拍照: 已请求 %1 台相机，正在对齐触发...").arg(m_snapAllPending));
 }
 
 /** 批量软触发：给每台已打开相机各发一次 TriggerSoftware（异步下发）。 */

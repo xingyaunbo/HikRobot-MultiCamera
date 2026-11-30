@@ -205,12 +205,42 @@ public:
     /** 录像期间持续索取整帧；关闭录像后恢复只送预览，避免整帧拷贝的额外开销。 */
     void setWantFull(bool on);
 
+    /**
+     * 开启“采集线程自己触发”模式。
+     *
+     * 相机被设为软触发后不会自己出图，必须有人发 TriggerSoftware。
+     * 由本线程按 intervalMs 自己触发，好处是：
+     *   - 预览不再占用 UI 线程去做控制通道写操作（GigE 控制通道在取流时很慢）；
+     *   - 拍照时四路各自在本线程触发，几乎同一时刻曝光，不需要 UI 串行等待。
+     */
+    void setSelfTrigger(bool on, int intervalMs = 300);
+
+    /**
+     * 暂停/恢复“预览自动触发”。
+     *
+     * 拍照期间把其他相机的预览停掉，让链路上只剩要拍的那几帧，
+     * 把带宽全留给照片，这是“照片不缺包”的关键保证。
+     */
+    void setPreviewPaused(bool on);
+
+    /**
+     * 设置拍照触发的绝对时刻（steady 时钟毫秒）。
+     *
+     * 批量拍照时主线程给四路设同一个时刻，四个采集线程都睡到那一刻再触发，
+     * 这样四张照片的曝光时刻差只在毫秒级，而不是各自醒来就触发（可能差几十毫秒）。
+     * 传 0 表示不等待，立即触发（单张拍照用）。
+     */
+    void setShotDeadline(qint64 steadyMs);
+
 signals:
     /** 缩小后的预览图（尺寸不超过 setPreviewSize 指定的值）。 */
     void previewReady(int cameraId, const cv::Mat& mat);
 
-    /** 整帧原图，仅在有拍照/录像需求时发出。 */
-    void fullFrameReady(int cameraId, const cv::Mat& mat);
+    /**
+     * 整帧原图，仅在有拍照/录像需求时发出。
+     * @param lostPackets 本帧丢包数（0 表示完整帧）；不为 0 时图像会撕裂/错位，不能直接当照片用。
+     */
+    void fullFrameReady(int cameraId, const cv::Mat& mat, int lostPackets);
 
     /** 每秒上报一次相机实际收到的帧率。 */
     void fpsChanged(int cameraId, double fps);
@@ -220,12 +250,26 @@ protected:
     void run() override;
 
 private:
+    /** 反复丢帧直到连续一次超时，说明队列和在途帧都已清空（拍照前用）。 */
+    void drainUntilQuiet(int maxMs);
+
+    /** 拍照期间打开/关闭本机链路限速：打开后这一帧独占带宽，不会缺包。 */
+    void applyShotLinkLimit(bool on);
+
     int m_id;                      //!< 会话 id，随信号一起发出
     void* m_cam;                   //!< 相机句柄（MV_CC_* 使用的 void*）
     std::atomic<bool> m_running{true};      //!< 采集循环开关，stop() 置 false
     std::atomic<bool> m_previewBusy{false}; //!< 上一帧预览界面还没画完，跳过送显
     std::atomic<bool> m_wantFull{false};    //!< 录像中：每帧都要整帧
     std::atomic<bool> m_fullOnce{false};    //!< 拍照：只要下一整帧
+    std::atomic<bool> m_selfTrigger{false}; //!< 软触发模式下由本线程自己发 TriggerSoftware
+    std::atomic<int> m_triggerMs{300};      //!< 预览触发间隔(ms)，即预览帧率 = 1000/该值
+    std::atomic<bool> m_previewPaused{false}; //!< 拍照期间暂停预览触发，带宽全部让给照片
+    std::atomic<qint64> m_shotDeadlineMs{0};  //!< 本次拍照的触发时刻（steady 毫秒，0=立即触发）
+    int m_shotLimitBps = 200000000;  //!< 拍照时使用的链路限速值（bps）
+    int m_shotTimeoutMs = 1000;      //!< 拍照等帧超时（按帧大小自适应，像素越高等越久）
+    bool m_limitProbed = false;      //!< 是否已探测过相机是否支持链路限速节点
+    bool m_limitSupported = false;   //!< 相机是否支持 DeviceLinkThroughputLimit
     std::atomic<int> m_previewW{1280};      //!< 预览目标宽（卡片尺寸）
     std::atomic<int> m_previewH{960};       //!< 预览目标高
     std::vector<unsigned char> m_buf;       //!< 像素转换输出缓冲，按帧复用避免反复分配
@@ -307,6 +351,7 @@ struct CameraSession
     bool recording = false;             //!< 是否正在录像
     QString pendingRecordPath;          //!< 待创建录像文件的路径（等第一整帧到了才知道分辨率）
     QString pendingSnapPath;            //!< 待保存的拍照路径（等下一整帧到了再落盘）
+    int snapRetry = 0;                  //!< 本张照片因缺包已重拍次数（最多 3 次）
 };
 
 // ============================================================
@@ -345,7 +390,7 @@ private slots:
 
     // ---------- 帧显示 / 帧率 ----------
     void onPreview(int cameraId, const cv::Mat& mat);          //!< 显示一路的缩小预览图
-    void onFullFrame(int cameraId, const cv::Mat& mat);        //!< 处理一路的整帧（拍照/录像）
+    void onFullFrame(int cameraId, const cv::Mat& mat, int lostPackets); //!< 处理一路的整帧（拍照/录像），含丢包数
     void onPreviewSizeChanged(int cameraId, const QSize& size); //!< 卡片尺寸变化 -> 调整缩放
     void onFps(int cameraId, double fps);
 
@@ -404,7 +449,8 @@ private:
     QString deviceIp(int index) const;      //!< IP（USB 返回 "USB"）
 
     // ---------- 动作 ----------
-    void saveSnap(CameraSession* cs, const QString& path); //!< 保存一路最新帧
+    void saveSnap(CameraSession* cs, const QString& path, qint64 deadlineMs = 0); //!< 保存一路最新帧
+    void finishSnapOne(CameraSession* cs, bool ok, const QString& path); //!< 一张拍照结束（成败都走这里收尾）
     void toggleRecord(CameraSession* cs);                  //!< 开/停一路录像
 
 private:
@@ -418,7 +464,9 @@ private:
     bool m_batchOpening = false;        //!< true 表示正在批量打开，暂不逐台切换当前相机
     int m_snapAllPending = 0;           //!< 批量拍照：还没落盘的相机数
     int m_snapAllDone = 0;              //!< 批量拍照：已成功落盘的相机数
+    int m_snapAllFailed = 0;            //!< 批量拍照：缺包放弃/超时的相机数
     int m_snapAllTotal = 0;             //!< 批量拍照：本次请求的相机总数
+    QTimer* m_snapTimeout = nullptr;    //!< 拍照超时兜底：恢复预览、结束批量状态
     ParamReader* m_reader = nullptr;    //!< 正在运行的参数读取线程（同一时间只允许一个）
     int m_paramToken = 0;               //!< 参数读取请求序号，用于丢弃过期结果
     bool m_refreshAgain = false;        //!< 读取进行中又收到刷新请求，结束后补一次

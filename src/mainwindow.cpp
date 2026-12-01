@@ -1,5 +1,7 @@
 #include "mainwindow.h"
 
+#include "detectpage.h"
+
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QDateTime>
@@ -637,7 +639,7 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
                 c->snapRetry = 0;
                 ++dropped;
             }
-            if (c->grab) c->grab->setPreviewPaused(false);
+            if (c->grab) c->grab->setPreviewPaused(!previewVisible());
         }
         if (m_snapAllPending > 0) {
             m_snapAllFailed += m_snapAllPending;
@@ -682,7 +684,34 @@ void MultiCameraWindow::buildUi()
 {
     auto* central = new QWidget;
     setCentralWidget(central);
-    auto* root = new QHBoxLayout(central);
+
+    // 顶层标签：采集 / 算法检测（检测页是从“照片算法处理测试”合并进来的）
+    auto* outer = new QVBoxLayout(central);
+    outer->setContentsMargins(0, 0, 0, 0);
+    m_mainTabs = new QTabWidget(central);
+    outer->addWidget(m_mainTabs);
+
+    // ============ 采集页 ============
+    auto* camPage = new QWidget(m_mainTabs);
+    auto* root = new QHBoxLayout(camPage);
+
+    // 采集页与算法检测页在这里一起挂到顶层标签（检测页不依赖相机参数页，可独立使用）
+    m_mainTabs->addTab(camPage, QStringLiteral("采集"));
+    m_detectPage = new DetectPage(m_mainTabs);
+    m_mainTabs->addTab(m_detectPage, QStringLiteral("算法检测"));
+
+    // 切到“算法检测”页时暂停所有相机预览：
+    // 检测要吃 CPU，预览又没人看；继续 25fps 取流会让检测和界面一起变慢。
+    // 切回采集页时恢复，但若还有拍照请求未完成则保持暂停，由 finishSnapOne 收尾恢复。
+    connect(m_mainTabs, &QTabWidget::currentChanged, this, [this](int index) {
+        const bool analyzing = (index != 0);
+        bool anySnap = false;
+        for (auto& c : m_cams)
+            if (!c->pendingSnapPath.isEmpty()) anySnap = true;
+        const bool pause = analyzing || anySnap;
+        for (auto& c : m_cams)
+            if (c->grab) c->grab->setPreviewPaused(pause);
+    });
 
     // ============ 左侧：设备 + 预览 ============
     auto* left = new QVBoxLayout();
@@ -1559,8 +1588,16 @@ void MultiCameraWindow::startGrabThread(CameraSession* cs)
     // 预览以“跟手”为优先：每 40ms 触发一次（目标 25fps），链路扛不住就自然丢帧，
     // 不做任何限速；真正要保证质量的拍照会在触发前临时限速并校验丢包。
     cs->grab->setSelfTrigger(true, 40);
+    // 如果当前正在“算法检测”页，直接以暂停状态启动，避免后台空跑预览
+    cs->grab->setPreviewPaused(!previewVisible());
     qDebug() << "[open]" << cs->serial << "预览触发间隔 40ms（目标 25fps，允许丢帧）";
     cs->grab->start();
+}
+
+/** 当前是否停留在“采集”标签页（决定预览是否有必要跑）。 */
+bool MultiCameraWindow::previewVisible() const
+{
+    return m_mainTabs && m_mainTabs->currentIndex() == 0;
 }
 
 /** 停止并回收采集线程：先请求停止，再 wait() 等它真正退出，最后 delete。 */
@@ -1797,7 +1834,8 @@ void MultiCameraWindow::onPreview(int cameraId, const cv::Mat& mat)
     CameraSession* cs = findSessionById(cameraId);
     if (!cs) return;
 
-    if (cs->open && cs->tile && cs->tile->view && !mat.empty()) {
+    // 不在采集页时跳过绘制：预览信号仍会回传，但不做无意义的 pixmap 更新
+    if (cs->open && cs->tile && cs->tile->view && cs->tile->isVisible() && !mat.empty()) {
         // cv::Mat 的 BGR888 内存布局与 QImage::Format_BGR888 一致，可直接包装（不拷贝）
         QImage qimg(mat.data, mat.cols, mat.rows, static_cast<int>(mat.step),
                     QImage::Format_BGR888);
@@ -1897,8 +1935,11 @@ void MultiCameraWindow::finishSnapOne(CameraSession* cs, bool ok, const QString&
 
     if (!anyPending) {
         if (m_snapTimeout) m_snapTimeout->stop();
-        for (auto& c : m_cams)
-            if (c->grab) c->grab->setPreviewPaused(false);
+        // 只有停留在采集页才恢复预览；在检测页恢复等于白白占用 CPU/带宽
+        if (previewVisible()) {
+            for (auto& c : m_cams)
+                if (c->grab) c->grab->setPreviewPaused(false);
+        }
     }
 
     if (m_snapAllPending > 0) {

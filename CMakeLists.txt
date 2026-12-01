@@ -20,7 +20,7 @@ set(CMAKE_AUTORCC ON)
 set(QT_DIR "D:/QT/6.12.0/msvc2022_64")
 set(CMAKE_PREFIX_PATH ${QT_DIR})
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
 
 # ============================================================
 # 2. OpenCV
@@ -41,7 +41,11 @@ set(MVS_LIB_DIR "${MVS_ROOT}/Libraries/win64")
 add_executable(${PROJECT_NAME}
     src/main.cpp
     src/mainwindow.cpp
+    src/defectdetector.cpp
+    src/detectpage.cpp
     include/mainwindow.h
+    include/defectdetector.h
+    include/detectpage.h
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -56,6 +60,7 @@ target_link_directories(${PROJECT_NAME} PRIVATE
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     Qt6::Widgets
+    Qt6::Concurrent
     ${OpenCV_LIBS}
     MvCameraControl
 )

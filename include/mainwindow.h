@@ -44,6 +44,7 @@ class QGridLayout;
 class QTableWidget;
 class QMouseEvent;
 class QTimer;
+class DetectPage;
 
 // ============================================================
 // 参数快照：在后台线程一次性读完，再交给界面回填
@@ -429,6 +430,7 @@ private:
 
     void startGrabThread(CameraSession* cs);  //!< 启动一路采集线程
     void stopGrabThread(CameraSession* cs);   //!< 停止并回收一路采集线程
+    bool previewVisible() const;              //!< 当前是否停留在“采集”标签页
 
     // ---------- 参数读写（作用于当前相机）----------
     void applyStructural(const std::function<void()>& fn); //!< 停流 -> 改参数 -> 重开流
@@ -505,6 +507,8 @@ private:
     // ---------- 状态与参数页 ----------
     QLabel* m_labelStatus = nullptr, *m_labelCount = nullptr;
     QTabWidget* m_tabs = nullptr;
+    QTabWidget* m_mainTabs = nullptr;   //!< 顶层标签页：采集 / 算法检测
+    DetectPage* m_detectPage = nullptr; //!< 算法检测页（合并自“照片算法处理测试”）
 
     // ===== 参数页控件（全部作用于当前相机）=====
 

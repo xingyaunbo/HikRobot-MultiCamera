@@ -398,7 +398,6 @@ private slots:
     void onSingleShot();
     void onSnap();
     void onRecord();
-    void onSnapAll();
     void onSoftTriggerAll();
     void onApplyExpGainAll();
 
@@ -451,6 +450,10 @@ private:
     // ---------- 动作 ----------
     void saveSnap(CameraSession* cs, const QString& path, qint64 deadlineMs = 0); //!< 保存一路最新帧
     void finishSnapOne(CameraSession* cs, bool ok, const QString& path); //!< 一张拍照结束（成败都走这里收尾）
+    void requestSnapAll();       //!< 「全部拍照」入口：选目录 + 入队
+    void startSnapAllBatch();    //!< 真正开始一批（从队列取一组）
+    void chooseSnapDir();        //!< 选择批量保存目录（记住上次选择）
+    void updateSnapDirLabel();   //!< 刷新保存目录显示
     void toggleRecord(CameraSession* cs);                  //!< 开/停一路录像
 
 private:
@@ -467,6 +470,11 @@ private:
     int m_snapAllFailed = 0;            //!< 批量拍照：缺包放弃/超时的相机数
     int m_snapAllTotal = 0;             //!< 批量拍照：本次请求的相机总数
     QTimer* m_snapTimeout = nullptr;    //!< 拍照超时兜底：恢复预览、结束批量状态
+    QString m_snapDir;                  //!< 批量拍照保存目录（记住，不用每次选）
+    int m_snapQueue = 0;                //!< 连点「全部拍照」排队的组数
+    bool m_snapBatchActive = false;     //!< 是否有某一组正在拍
+    QPushButton* m_btnSnapDir = nullptr; //!< 选择保存目录
+    QLabel* m_labelSnapDir = nullptr;   //!< 当前保存目录（显示 + 悬停看全路径）
     ParamReader* m_reader = nullptr;    //!< 正在运行的参数读取线程（同一时间只允许一个）
     int m_paramToken = 0;               //!< 参数读取请求序号，用于丢弃过期结果
     bool m_refreshAgain = false;        //!< 读取进行中又收到刷新请求，结束后补一次

@@ -8,12 +8,14 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QSet>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -594,6 +596,12 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
 
     buildUi();
     buildTabs();
+
+    // 恢复上次使用的批量保存目录，避免每次拍照都弹目录选择框
+    m_snapDir = QSettings(QStringLiteral("HikRobot"), QStringLiteral("MultiCameraPro"))
+                    .value(QStringLiteral("snapDir")).toString();
+    updateSnapDirLabel();
+
     enumDevices();
     updateActionState();
     statusBar()->showMessage(QStringLiteral("就绪"));
@@ -647,6 +655,15 @@ MultiCameraWindow::MultiCameraWindow(QWidget* parent) : QMainWindow(parent)
                     .arg(m_snapAllDone).arg(m_snapAllTotal).arg(m_snapAllFailed));
         } else if (dropped > 0) {
             m_labelStatus->setText(QStringLiteral("拍照超时: 未取到完整帧，已放弃"));
+        }
+
+        // 超时也要把批次状态收尾，否则连点排队会卡住
+        m_snapBatchActive = false;
+        if (m_snapQueue > 0) {
+            startSnapAllBatch();
+            m_labelStatus->setText(
+                QStringLiteral("%1  |  正在拍下一组（剩余 %2 组）")
+                    .arg(m_labelStatus->text()).arg(m_snapQueue));
         }
     });
 
@@ -778,9 +795,20 @@ void MultiCameraWindow::buildUi()
     m_btnSnapAll->setEnabled(false);
     m_btnTrigAll->setEnabled(false);
     m_btnApplyAll->setEnabled(false);
+    m_btnSnapAll->setToolTip(
+        QStringLiteral("点一次拍一组（每台一张完整帧），连点会排队逐组拍摄，质量不受影响"));
     batchBar->addWidget(m_btnSnapAll);
     batchBar->addWidget(m_btnTrigAll);
     batchBar->addWidget(m_btnApplyAll);
+
+    // 保存目录：选一次即可，之后每次「全部拍照」直接存到这里
+    batchBar->addSpacing(12);
+    m_btnSnapDir = new QPushButton(QStringLiteral("保存目录"), this);
+    m_labelSnapDir = new QLabel(QStringLiteral("未选择"), this);
+    m_labelSnapDir->setMaximumWidth(260);
+    batchBar->addWidget(m_btnSnapDir);
+    batchBar->addWidget(m_labelSnapDir);
+
     batchBar->addStretch();
     left->addLayout(batchBar);
 
@@ -814,7 +842,8 @@ void MultiCameraWindow::buildUi()
     connect(m_btnSnap, &QPushButton::clicked, this, &MultiCameraWindow::onSnap);
     connect(m_btnRec, &QPushButton::clicked, this, &MultiCameraWindow::onRecord);
     // 批量动作
-    connect(m_btnSnapAll, &QPushButton::clicked, this, &MultiCameraWindow::onSnapAll);
+    connect(m_btnSnapAll, &QPushButton::clicked, this, &MultiCameraWindow::requestSnapAll);
+    connect(m_btnSnapDir, &QPushButton::clicked, this, &MultiCameraWindow::chooseSnapDir);
     connect(m_btnTrigAll, &QPushButton::clicked, this, &MultiCameraWindow::onSoftTriggerAll);
     connect(m_btnApplyAll, &QPushButton::clicked, this, &MultiCameraWindow::onApplyExpGainAll);
     // 曝光/增益滑条
@@ -1897,8 +1926,11 @@ void MultiCameraWindow::finishSnapOne(CameraSession* cs, bool ok, const QString&
 
     if (!anyPending) {
         if (m_snapTimeout) m_snapTimeout->stop();
-        for (auto& c : m_cams)
-            if (c->grab) c->grab->setPreviewPaused(false);
+        // 还有排队中的下一组时不用恢复预览：紧接着又会暂停，来回切换没有意义
+        if (m_snapQueue == 0) {
+            for (auto& c : m_cams)
+                if (c->grab) c->grab->setPreviewPaused(false);
+        }
     }
 
     if (m_snapAllPending > 0) {
@@ -1906,22 +1938,35 @@ void MultiCameraWindow::finishSnapOne(CameraSession* cs, bool ok, const QString&
         if (ok) ++m_snapAllDone; else ++m_snapAllFailed;
 
         if (m_snapAllPending == 0) {
+            m_snapBatchActive = false;
+
+            QString result;
             if (m_snapAllFailed == 0)
-                m_labelStatus->setText(
-                    QStringLiteral("批量拍照完成: %1 张，全部为完整帧").arg(m_snapAllDone));
+                result = QStringLiteral("本组完成: %1 张，全部为完整帧").arg(m_snapAllDone);
             else
+                result = QStringLiteral("本组完成: 成功 %1/%2 张，%3 张缺包未保存")
+                             .arg(m_snapAllDone).arg(m_snapAllTotal).arg(m_snapAllFailed);
+
+            // 连点排队：本组结束立刻开始下一组（每组都会重新清场、对齐、校验）
+            if (m_snapQueue > 0) {
+                startSnapAllBatch();
                 m_labelStatus->setText(
-                    QStringLiteral("批量拍照结束: 成功 %1/%2 张，%3 张缺包未保存")
-                        .arg(m_snapAllDone).arg(m_snapAllTotal).arg(m_snapAllFailed));
+                    QStringLiteral("%1  |  正在拍下一组（剩余 %2 组）")
+                        .arg(result).arg(m_snapQueue));
+            } else {
+                m_labelStatus->setText(result);
+            }
         } else {
-            m_labelStatus->setText(QStringLiteral("批量拍照: %1/%2")
-                .arg(m_snapAllTotal - m_snapAllPending).arg(m_snapAllTotal));
+            m_labelStatus->setText(QStringLiteral("批量拍照: %1/%2（排队 %3 组）")
+                .arg(m_snapAllTotal - m_snapAllPending).arg(m_snapAllTotal).arg(m_snapQueue));
         }
     } else if (ok) {
         m_labelStatus->setText(QStringLiteral("已保存: %1").arg(path));
+        if (m_snapQueue > 0) startSnapAllBatch();   // 单张拍完后继续排队的批量
     } else {
         m_labelStatus->setText(QStringLiteral("拍照失败: %1（连续缺包，未保存）")
             .arg(cs ? cs->serial : QString()));
+        if (m_snapQueue > 0) startSnapAllBatch();
     }
 }
 
@@ -2065,21 +2110,78 @@ void MultiCameraWindow::onRecord()
 }
 
 /**
- * 批量拍照：四路在同一个时刻触发，各取一张完整帧，存到指定目录。
- *
- * 时序：
- *   暂停全部预览 -> 各线程清空旧帧 -> 睡到统一 deadline -> 四路同时触发
- *   -> 各自限速收帧 -> 校验 nLostPacket -> 完整才存盘（缺包自动重拍）
+ * 选择批量保存目录。
+ * 选一次后记住（写入 QSettings），以后点「全部拍照」直接存这里，不再弹框。
  */
-void MultiCameraWindow::onSnapAll()
+void MultiCameraWindow::chooseSnapDir()
 {
-    if (m_cams.empty()) return;
-    if (m_snapAllPending > 0) {
-        m_labelStatus->setText(QStringLiteral("上一批拍照尚未结束，请稍候再拍"));
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择批量保存目录"),
+        m_snapDir.isEmpty() ? QString() : m_snapDir);
+    if (dir.isEmpty()) return;
+
+    m_snapDir = dir;
+    QSettings(QStringLiteral("HikRobot"), QStringLiteral("MultiCameraPro"))
+        .setValue(QStringLiteral("snapDir"), dir);
+    updateSnapDirLabel();
+    m_labelStatus->setText(QStringLiteral("批量保存目录: %1").arg(dir));
+}
+
+/** 刷新目录显示：中间省略，悬停可看到完整路径。 */
+void MultiCameraWindow::updateSnapDirLabel()
+{
+    if (!m_labelSnapDir) return;
+
+    if (m_snapDir.isEmpty()) {
+        m_labelSnapDir->setText(QStringLiteral("未选择"));
+        m_labelSnapDir->setToolTip(QStringLiteral("点「保存目录」选择，选一次即可"));
         return;
     }
-    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择批量保存目录"));
-    if (dir.isEmpty()) return;
+    const QFontMetrics fm(m_labelSnapDir->font());
+    m_labelSnapDir->setText(fm.elidedText(m_snapDir, Qt::ElideMiddle, 250));
+    m_labelSnapDir->setToolTip(m_snapDir);
+}
+
+/**
+ * 「全部拍照」入口。
+ *
+ * - 还没选目录：先弹一次目录选择，选完记住；
+ * - 之后每点一次 = 拍一组（每台相机一张完整帧），不再弹框；
+ * - 连点时不会丢拍也不会降质量：当前组拍完自动开始下一组，
+ *   每组都完整走「暂停预览 -> 清场 -> 统一时刻触发 -> 校验缺包 -> 重拍」流程。
+ */
+void MultiCameraWindow::requestSnapAll()
+{
+    if (m_cams.empty()) return;
+
+    bool anyOpen = false;
+    for (auto& c : m_cams)
+        if (c->open) { anyOpen = true; break; }
+    if (!anyOpen) {
+        m_labelStatus->setText(QStringLiteral("没有已打开的相机"));
+        return;
+    }
+
+    if (m_snapDir.isEmpty()) {
+        chooseSnapDir();
+        if (m_snapDir.isEmpty()) return;   // 用户取消
+    }
+
+    ++m_snapQueue;                        // 每次点击排一组
+    if (!m_snapBatchActive) {
+        startSnapAllBatch();
+    } else {
+        m_labelStatus->setText(
+            QStringLiteral("已排队 %1 组，当前组拍完自动继续（每组均保证完整帧）")
+                .arg(m_snapQueue));
+    }
+}
+
+/** 从队列取一组开始拍摄：四路在同一时刻触发，各自独立校验缺包。 */
+void MultiCameraWindow::startSnapAllBatch()
+{
+    if (m_snapQueue <= 0) return;
+    --m_snapQueue;
 
     m_snapAllPending = 0;
     m_snapAllDone = 0;
@@ -2094,12 +2196,21 @@ void MultiCameraWindow::onSnapAll()
     for (auto& c : m_cams) {
         if (!c->open) continue;
         // 文件名带序列号，保证多路不重名
-        saveSnap(c.get(), dir + "/snap_" + c->serial + "_" + ts + ".jpg", deadline);
+        saveSnap(c.get(), m_snapDir + "/snap_" + c->serial + "_" + ts + ".jpg", deadline);
         ++m_snapAllPending;
         ++m_snapAllTotal;
     }
+
+    if (m_snapAllTotal == 0) {
+        m_snapBatchActive = false;
+        m_labelStatus->setText(QStringLiteral("没有已打开的相机"));
+        return;
+    }
+
+    m_snapBatchActive = true;
     m_labelStatus->setText(
-        QStringLiteral("批量拍照: 已请求 %1 台相机，正在对齐触发...").arg(m_snapAllPending));
+        QStringLiteral("批量拍照: 已请求 %1 台，正在对齐触发...（排队 %2 组）")
+            .arg(m_snapAllPending).arg(m_snapQueue));
 }
 
 /** 批量软触发：给每台已打开相机各发一次 TriggerSoftware（异步下发）。 */

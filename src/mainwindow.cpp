@@ -752,13 +752,15 @@ void MultiCameraWindow::buildUi()
     m_btnShot = new QPushButton(QStringLiteral("单张拍摄"), this);
     m_btnSnap = new QPushButton(QStringLiteral("拍照"), this);
     m_btnRec = new QPushButton(QStringLiteral("开始录像"), this);
+    // 「单张拍摄」在触发模式下意义不大（预览本身就是触发帧），按要求隐藏
+    m_btnShot->setVisible(false);
     // 这三个按钮都作用于“当前相机”，没有选中相机时禁用
     m_btnShot->setEnabled(false);
     m_btnSnap->setEnabled(false);
     m_btnRec->setEnabled(false);
     hbox->addWidget(btnOpen);
     hbox->addWidget(btnClose);
-    hbox->addWidget(m_btnShot);
+    hbox->addWidget(m_btnShot);   // 已隐藏，布局不会为它留空
     hbox->addWidget(m_btnSnap);
     hbox->addWidget(m_btnRec);
     hbox->addSpacing(12);
